@@ -1,0 +1,9 @@
+# Release files.
+build/release/
+
+# Results of build.ps1 and the product bundles.
+build/bin/
+build/bundles/
+
+# Screenshots, keys and host keys of the test environment.
+test/out/

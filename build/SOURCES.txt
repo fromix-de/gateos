@@ -1,0 +1,20 @@
+Source code of the third-party packages in the installation image
+=================================================================
+
+The installation image contains binary packages of OpenBSD. This archive
+holds their complete corresponding source code:
+
+  ports/      the port directories of the packages from the ports tree of
+              the OpenBSD release the image is based on: Makefile, distinfo,
+              patches and package lists, which describe how the packages
+              were built from the original sources
+  distfiles/  the original source archives of the packages, as listed in
+              the distinfo files of the ports
+
+The ports tree is the signed ports.tar.gz of the OpenBSD release. The ports
+of packages corrected since the release come from the stable branch of the
+OpenBSD CVS repository. Each distfile was verified against the SHA256
+checksum in its distinfo file.
+
+The source code of the OpenBSD base system is published by the OpenBSD
+project with each release (src.tar.gz, sys.tar.gz).

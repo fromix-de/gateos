@@ -1,0 +1,1523 @@
+#!/bin/ksh
+#
+# Installer of a gateOS system using the OpenBSD answer file.
+# /.profile of the installation ramdisk starts it. If it ends without
+# installing, the menu of the OpenBSD installer follows.
+#
+# Trying it on a running system leaves network and disks unchanged; the
+# response file and the configuration files go to /tmp/gateos-test:
+#	GATEOS=<dir> GATEOS_TEST=1 VNAME=8.0 VERSION=80 ARCH=amd64 ksh <dir>/setup
+
+GATEOS=${GATEOS:-/gateos}
+MIN_DISK_GB=11
+# Memory of the tested equipment (docs/VIRTUALBOX.md); less only warns.
+RECOMMENDED_MEMORY_MB=2048
+MIN_PASSWORD=12
+DEFAULT_TIMEZONE=Europe/Berlin
+ANSWERS=/tmp/gateos.conf
+INSTALL_LOG=/tmp/gateos-install.log
+LOG_LINES=12
+# Name shown as the brand: the title of the profile, written by build.sh.
+BRAND=gateOS
+[[ -f $GATEOS/brand ]] && . $GATEOS/brand
+T_HEADER="$BRAND  Installation"
+# Operating mode: single, or second for the second node of a pair.
+MODE=single
+
+. $GATEOS/lib.sh
+. $GATEOS/ui.sh
+. $GATEOS/detect.sh
+. $GATEOS/check.sh
+. $GATEOS/extensions.sh
+. $GATEOS/answers.sh
+TARGET=/mnt
+if [[ ${GATEOS_TEST:-0} == 1 ]]; then
+	ANSWERS=/tmp/gateos-test/gateos.conf
+	TARGET=/tmp/gateos-test
+fi
+. $GATEOS/conf.sh
+. $GATEOS/install.sh
+. $GATEOS/progress.sh
+. $GATEOS/access.sh
+
+# step_label prints the position of the current screen in the sequence of
+# screens of the operating mode (see main).
+step_label() {
+	# The first screen precedes the choice of the language.
+	ui_fmt "${T_STEP:-$STEP / $STEPS}" "$STEP" "$STEPS"
+}
+
+# --- Hardware -----------------------------------------------------------
+
+# detect_hardware fills MEMORY_MB, the DISK_* and NIC_* arrays and the
+# installation medium: MEDIUM for a USB disk, MEDIUM_CD for a CD drive.
+detect_hardware() {
+	typeset _d _if _i=0
+	hosts_prepare
+	MEMORY_MB=$(memory_mb)
+	MEDIUM= MEDIUM_CD=
+	for _d in $(disk_names); do
+		DISK_NAME[_i]=$_d
+		DISK_GB[_i]=$(disk_gb $_d)
+		DISK_MODEL[_i]=$(disk_model $_d)
+		is_medium $_d && MEDIUM=$_d
+		((_i += 1))
+	done
+	if [[ -z $MEDIUM ]]; then
+		for _d in $(cd_names); do
+			is_medium $_d && MEDIUM_CD=$_d && break
+		done
+	fi
+	_i=0
+	for _if in $(nic_names); do
+		nic_add $_if
+		# The hardware screen shows every card, also those of a link
+		# aggregation, which leave the network table.
+		HW_NIC[_i]="$(ui_pad 7 "$_if")$(
+			ui_pad 20 "${NIC_MAC[_i]}")${NIC_MODEL[_i]}"
+		((_i += 1))
+	done
+	suggest_roles
+}
+
+# nic_add <if> adds a row for a network card to the network table.
+nic_add() {
+	typeset _i=${#NIC_NAME[*]}
+	NIC_NAME[_i]=$1
+	NIC_MAC[_i]=$(nic_lladdr $1)
+	NIC_MODEL[_i]=$(nic_model $1)
+	NIC_ROLE[_i]=none NIC_DHCP[_i]=0 NIC_LINK[_i]= NIC_ADDR[_i]=
+	NIC_PARENT[_i]= NIC_VLAN[_i]= NIC_PORTS[_i]=
+}
+
+show_hardware() {
+	typeset _r=7 _i=0 _note
+	if [[ -z ${DETECTED:-} ]]; then
+		ui_screen "$T_HW_TITLE" "$(step_label)"
+		ui_text 5 $IC $IW "$T_HW_DETECTING"
+		detect_hardware
+		DETECTED=1
+	fi
+	# Draw after the detection: mounting the disks to find the medium can
+	# print kernel messages (e.g. about unclean file systems) on the console.
+	ui_screen "$T_HW_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_NEXT"
+	ui_text 5 $IC 22 "$T_HW_MEMORY" "$C_LABEL"
+	ui_text 5 $((IC + 22)) $((IW - 22)) "$MEMORY_MB MB"
+	# The firmware keeps a part, so equipment with this size shows less.
+	if ((MEMORY_MB * 100 < RECOMMENDED_MEMORY_MB * 94)); then
+		ui_text $((ROWS - 4)) $IC $IW \
+		    "$(ui_fmt "$T_HW_MEMORY_LOW" $RECOMMENDED_MEMORY_MB)" "$C_WARN"
+	fi
+
+	ui_text $_r $IC $IW "$T_HW_DISKS" "$C_LABEL"
+	((${#DISK_NAME[*]} == 0)) && ui_text $((_r + 1)) $((IC + 2)) 20 "$T_HW_NONE"
+	while ((_i < ${#DISK_NAME[*]})); do
+		((_r += 1))
+		_note=
+		[[ ${DISK_NAME[_i]} == "$MEDIUM" ]] && _note="  ($T_HW_MEDIUM)"
+		ui_text $_r $((IC + 2)) $((IW - 2)) "$(disk_line $_i)$_note"
+		((_i += 1))
+	done
+
+	((_r += 2))
+	ui_text $_r $IC $IW "$T_HW_NICS" "$C_LABEL"
+	((${#HW_NIC[*]} == 0)) && ui_text $((_r + 1)) $((IC + 2)) 20 "$T_HW_NONE"
+	_i=0
+	while ((_i < ${#HW_NIC[*]})); do
+		((_r += 1))
+		ui_text $_r $((IC + 2)) $((IW - 2)) "${HW_NIC[_i]}"
+		((_i += 1))
+	done
+	ui_wait
+}
+
+# --- Disk ---------------------------------------------------------------
+
+# choose_disk sets TARGET_I to the index of the target disk in DISK_NAME.
+# The installation medium is no candidate.
+choose_disk() {
+	typeset _i=0 _n=0
+	unset CANDIDATE
+	while ((_i < ${#DISK_NAME[*]})); do
+		if [[ ${DISK_NAME[_i]} != "$MEDIUM" ]]; then
+			CANDIDATE[_n]=$_i
+			((_n += 1))
+		fi
+		((_i += 1))
+	done
+	if ((_n == 0)); then
+		ui_screen "$T_DISK_TITLE" "$(step_label)"
+		ui_footer "Esc: $T_BACK"
+		ui_text 5 $IC $IW "$T_DISK_NONE" "$C_ERR"
+		ui_wait_esc
+		return 1
+	fi
+	while :; do
+		if ((_n == 1)); then
+			TARGET_I=${CANDIDATE[0]}
+		else
+			ui_screen "$T_DISK_TITLE" "$(step_label)"
+			ui_footer "$T_KEYS_MENU"
+			ui_text 5 $IC $IW "$T_DISK_CHOOSE"
+			unset MENU_ITEMS
+			_i=0
+			while ((_i < _n)); do
+				MENU_ITEMS[_i]=$(disk_line ${CANDIDATE[_i]})
+				((_i += 1))
+			done
+			MENU_SEL=0
+			ui_menu 7 $IC $IW || return 1
+			TARGET_I=${CANDIDATE[MENU_SEL]}
+		fi
+		confirm_disk && return 0
+		((_n == 1)) && return 1
+	done
+}
+
+# disk_line <index> prints name, size and model of a disk.
+disk_line() {
+	typeset -R5 _gb=${DISK_GB[$1]}
+	ui_pad 7 "${DISK_NAME[$1]}"
+	ui_out "$_gb GB   ${DISK_MODEL[$1]}"
+}
+
+# confirm_disk shows the layout of the target disk and asks twice whether
+# to erase it.
+confirm_disk() {
+	typeset _d=${DISK_NAME[TARGET_I]} _gb=${DISK_GB[TARGET_I]} _r
+	typeset _mount _size _share
+	while :; do
+		ui_screen "$T_DISK_TITLE" "$(step_label)"
+		ui_text 5 $IC 22 "$T_DISK_TARGET" "$C_LABEL"
+		ui_text 5 $((IC + 22)) $((IW - 22)) "$(disk_line $TARGET_I)"
+		if ((_gb < MIN_DISK_GB)); then
+			ui_footer "Esc: $T_BACK"
+			ui_text 7 $IC $IW "$(ui_fmt "$T_DISK_SMALL" $_gb $MIN_DISK_GB)" \
+				"$C_ERR"
+			ui_wait_esc
+			return 1
+		fi
+		ui_text 7 $IC $IW "$T_DISK_LAYOUT" "$C_LABEL"
+		_r=8
+		while read _mount _size _share; do
+			ui_text $_r $((IC + 2)) 14 "$_mount"
+			ui_text $_r $((IC + 16)) 10 "$_size"
+			ui_text $_r $((IC + 26)) 6 "$_share"
+			ui_text $_r $((IC + 33)) $((IW - 33)) "$(part_purpose $_mount)"
+			((_r += 1))
+		done <$GATEOS/disklabel.template
+		ui_text $_r $IC $IW "$T_DISK_LAYOUT_HINT"
+		((_r += 1))
+		((_r += 1))
+		ui_text $_r $IC $IW "$(ui_fmt "$T_DISK_WARN" $_d)" "$C_WARN"
+		ui_footer "$T_KEYS_MENU"
+		set -A MENU_ITEMS -- "$(ui_fmt "$T_DISK_ERASE" $_d)" "$T_BACK"
+		MENU_SEL=1
+		ui_menu $((_r + 2)) $IC 40 || return 1
+		((MENU_SEL == 0)) || return 1
+		ui_footer "$T_KEYS_DIALOG"
+		ui_confirm "$T_DLG_TITLE" "$(ui_fmt "$T_DLG_ERASE" $_d)" \
+			"$T_NO" "$T_YES_ERASE" && return 0
+	done
+}
+
+# part_purpose <mount point> prints what a partition of the layout holds.
+part_purpose() {
+	case $1 in
+	/)		print -r -- "$T_PART_ROOT";;
+	swap)		print -r -- "$T_PART_SWAP";;
+	/tmp)		print -r -- "$T_PART_TMP";;
+	/usr)		print -r -- "$T_PART_USR";;
+	/usr/local)	print -r -- "$T_PART_LOCAL";;
+	/var)		print -r -- "$T_PART_VAR";;
+	esac
+}
+
+# --- Network roles ------------------------------------------------------
+
+# suggest_roles proposes roles for the detected cards: with three or more
+# cards management, internal and external; with two management and the
+# service network; with one all roles on that card.
+suggest_roles() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		NIC_ROLE[_i]=none
+		((_i += 1))
+	done
+	case ${#NIC_NAME[*]} in
+	0)	;;
+	1)	NIC_ROLE[0]=all;;
+	2)	NIC_ROLE[0]=mgmt
+		NIC_ROLE[1]=svc;;
+	*)	NIC_ROLE[0]=mgmt
+		NIC_ROLE[1]=int
+		NIC_ROLE[2]=ext;;
+	esac
+}
+
+role_label() {
+	case $1 in
+	mgmt)	print -r -- "$T_ROLE_MGMT";;
+	int)	print -r -- "$T_ROLE_INT";;
+	ext)	print -r -- "$T_ROLE_EXT";;
+	svc)	print -r -- "$T_ROLE_SVC";;
+	all)	print -r -- "$T_ROLE_ALL";;
+	sync)	print -r -- "$T_ROLE_SYNC";;
+	*)	print -r -- "$T_ROLE_NONE";;
+	esac
+}
+
+# role_domain <role> prints the routing domain of a card with this role.
+role_domain() {
+	if [[ $1 == none ]]; then
+		print -- -
+	else
+		card_rdomain $1
+	fi
+}
+
+# role_list prints the roles a card can take; the installer asks for the card
+# between the nodes only on a second node.
+role_list() {
+	print none mgmt int ext svc all
+	[[ $MODE == second ]] && print sync
+	return 0
+}
+
+# role_step <role> <+1|-1> prints the neighbouring role in role_list.
+role_step() {
+	typeset _i=0 _n
+	set -A _roles -- $(role_list)
+	_n=${#_roles[*]}
+	while ((_i < _n)) && [[ ${_roles[_i]} != "$1" ]]; do
+		((_i += 1))
+	done
+	print ${_roles[(_i + $2 + _n) % _n]}
+}
+
+# roles_valid succeeds if management, internal and external are each
+# assigned to exactly one card and at most one card, no VLAN and no link
+# aggregation, leads to the other node.
+roles_valid() {
+	typeset _i=0 _mgmt=0 _int=0 _ext=0 _sync=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		case ${NIC_ROLE[_i]} in
+		mgmt)	((_mgmt += 1));;
+		int)	((_int += 1));;
+		ext)	((_ext += 1));;
+		svc)	((_int += 1)); ((_ext += 1));;
+		all)	((_mgmt += 1)); ((_int += 1)); ((_ext += 1));;
+		sync)	((_sync += 1))
+			[[ -z ${NIC_VLAN[_i]}${NIC_PORTS[_i]} ]] || return 1;;
+		esac
+		((_i += 1))
+	done
+	((_mgmt == 1 && _int == 1 && _ext == 1 && _sync <= 1))
+}
+
+# nic_of <role> prints the index of the card with this card role.
+nic_of() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_ROLE[_i]} == "$1" ]] && { print $_i; return; }
+		((_i += 1))
+	done
+}
+
+# roles_svc succeeds if one card carries the internal and external role.
+roles_svc() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_ROLE[_i]} == svc ]] && return 0
+		((_i += 1))
+	done
+	return 1
+}
+
+# roles_shared succeeds if one card carries all roles.
+roles_shared() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_ROLE[_i]} == all ]] && return 0
+		((_i += 1))
+	done
+	return 1
+}
+
+# net_refresh reads link state and address of all cards and starts DHCP on
+# cards that have a link.
+net_refresh() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		NIC_LINK[_i]=$(nic_link ${NIC_NAME[_i]})
+		if [[ ${NIC_LINK[_i]} == active && ${NIC_DHCP[_i]} == 0 ]]; then
+			dhcp_start ${NIC_NAME[_i]}
+			NIC_DHCP[_i]=1
+		fi
+		NIC_ADDR[_i]=$(nic_inet ${NIC_NAME[_i]})
+		((_i += 1))
+	done
+}
+
+# Columns of the network table: card, MAC address (for a VLAN its network
+# card and ID, for a link aggregation its cards), link, IPv4, role, routing domain.
+set -A NET_WIDTH -- 9 18 10 15 13 7
+
+# Most rows of the network table (cards and VLANs) that fit in the panel
+# of a 24-line screen, together with the lines below the table.
+NET_ROWS=8
+
+net_row() {
+	typeset _r=$1 _c=$IC _i=0 _colour=$2
+	shift 2
+	while (($# > 0)); do
+		ui_text $_r $_c ${NET_WIDTH[_i]} "$1" "$_colour"
+		((_c += NET_WIDTH[_i]))
+		((_i += 1))
+		shift
+	done
+}
+
+net_draw() {
+	typeset _i=0 _r _link _linkcolour _colour
+	while ((_i < ${#NIC_NAME[*]})); do
+		_r=$((7 + _i))
+		case ${NIC_LINK[_i]} in
+		active)		_link=$T_NET_UP _linkcolour=$C_OK;;
+		"no carrier")	_link=$T_NET_DOWN _linkcolour=$C_ERR;;
+		*)		_link=- _linkcolour=$C_TEXT;;
+		esac
+		_colour=$C_TEXT
+		if ((_i == NET_SEL)); then
+			_colour=$C_SEL _linkcolour=$C_SEL
+		fi
+		net_row $_r "$_colour" "${NIC_NAME[_i]}" "$(nic_hw $_i)"
+		ui_text $_r $((IC + 27)) 10 "$_link" "$_linkcolour"
+		ui_text $_r $((IC + 37)) 35 "$(ui_pad 15 "${NIC_ADDR[_i]:--}")$(
+			ui_pad 13 "$(role_label ${NIC_ROLE[_i]})")$(
+			role_domain ${NIC_ROLE[_i]})" "$_colour"
+		((_i += 1))
+	done
+}
+
+# nic_hw <index> prints the hardware column of a row: the MAC address of a
+# network card, the network card and ID of a VLAN, the network cards of a
+# link aggregation; nic_note names them in full.
+nic_hw() {
+	if [[ -n ${NIC_VLAN[$1]} ]]; then
+		print -r -- "${NIC_PARENT[$1]} VLAN ${NIC_VLAN[$1]}"
+	elif [[ -n ${NIC_PORTS[$1]} ]]; then
+		print -r -- "${NIC_PORTS[$1]}"
+	else
+		print -r -- "${NIC_MAC[$1]}"
+	fi
+}
+
+# nic_note <index> describes the selected row: the model of a network card,
+# the network cards of a link aggregation with their link state.
+nic_note() {
+	typeset _if _list= _link
+	if [[ -z ${NIC_PORTS[$1]} ]]; then
+		print -r -- "${NIC_NAME[$1]}, $T_NET_MODEL: ${NIC_MODEL[$1]}"
+		return
+	fi
+	for _if in ${NIC_PORTS[$1]}; do
+		_link=$T_NET_DOWN
+		[[ $(nic_link $_if) == active ]] && _link=$T_NET_UP
+		_list="$_list, $_if $_link"
+	done
+	print -r -- "${NIC_NAME[$1]}, LACP: ${_list#, }"
+}
+
+# assign_roles shows the cards with link state and address and lets the
+# user assign the card roles; + adds a VLAN to the selected network card or
+# link aggregation, b makes a link aggregation, - removes either.
+assign_roles() {
+	typeset _n _r _error= _warning _draw=1
+	while :; do
+		_n=${#NIC_NAME[*]}
+		if ((_draw)); then
+			assign_roles_screen || return 1
+			_draw=0
+		fi
+		_r=$((7 + _n))
+		net_refresh
+		net_draw
+		ui_text $_r $IC $IW "$(nic_note $NET_SEL)" "$C_LABEL"
+		ui_text $((_r + 1)) $IC $IW "$(role_desc ${NIC_ROLE[NET_SEL]})"
+		_r=$((ROWS - 4))
+		_warning=
+		((_n < 3)) && _warning=$T_NET_RECOMMEND
+		roles_svc && _warning=$T_NET_SVC
+		roles_shared && _warning=$T_NET_NOSEP
+		[[ $MODE == second ]] && _warning=$T_JOIN_ROLES
+		ui_text $_r $IC $IW "$_warning" "$C_WARN"
+		ui_text $((_r + 1)) $IC $IW "$_error" "$C_ERR"
+		ui_key 10
+		case $KEY in
+		up)	((NET_SEL > 0)) && ((NET_SEL -= 1));;
+		down)	((NET_SEL < _n - 1)) && ((NET_SEL += 1));;
+		left)	NIC_ROLE[NET_SEL]=$(role_step ${NIC_ROLE[NET_SEL]} -1);;
+		right)	NIC_ROLE[NET_SEL]=$(role_step ${NIC_ROLE[NET_SEL]} 1);;
+		+)	if ((_n >= NET_ROWS)); then
+				_error=$T_NET_VLAN_FULL
+				continue
+			fi
+			vlan_add
+			_draw=1;;
+		b|B)	if (($(set -- $(aggr_free); print $#) < 2)); then
+				_error=$T_NET_AGGR_FEW
+				continue
+			fi
+			_draw=1
+			aggr_add || { _error=$T_NET_AGGR_FAILED; continue; };;
+		-)	if [[ -n ${NIC_VLAN[NET_SEL]} ]]; then
+				row_remove $NET_SEL
+			elif [[ -z ${NIC_PORTS[NET_SEL]} ]]; then
+				_error=$T_NET_VLAN_PHYS
+				continue
+			elif has_vlan ${NIC_NAME[NET_SEL]}; then
+				_error=$T_NET_AGGR_VLAN
+				continue
+			else
+				aggr_remove $NET_SEL
+			fi
+			_draw=1;;
+		\?)	net_help
+			_draw=1;;
+		enter)	roles_valid && return 0
+			_error=$T_NET_INVALID
+			continue;;
+		esc)	return 1;;
+		esac
+		[[ -n $KEY ]] && _error=
+	done
+}
+
+# role_desc <role> prints the explanation of a role for the selected card.
+role_desc() {
+	case $1 in
+	mgmt)	print -r -- "$T_NET_DESC_MGMT";;
+	int)	print -r -- "$T_NET_DESC_INT";;
+	ext)	print -r -- "$T_NET_DESC_EXT";;
+	svc)	print -r -- "$T_NET_DESC_SVC";;
+	all)	print -r -- "$T_NET_DESC_ALL";;
+	sync)	print -r -- "$T_NET_DESC_SYNC";;
+	*)	print -r -- "$T_NET_DESC_NONE";;
+	esac
+}
+
+# net_help shows the explanations of the network screen until Esc or Enter.
+net_help() {
+	typeset _r=5 _line
+	ui_screen "$T_NET_HELP_TITLE" "$(step_label)"
+	ui_footer "Enter/Esc: $T_BACK"
+	for _line in "$T_NET_ROLES1" "$T_NET_ROLES2" "$T_NET_ROLES3" "" \
+	    "$T_NET_RDOMAIN" "$T_NET_DHCP" "" "$T_NET_VLAN_HINT" "$T_NET_AGGR_HINT1" \
+	    "$T_NET_AGGR_HINT2" "$T_NET_HINT" "" "Esc: $T_BACK"; do
+		ui_text $_r $IC $IW "$_line"
+		((_r += 1))
+	done
+	ui_wait || :
+}
+
+# assign_roles_screen draws the title and the head of the network table;
+# it fails if there is no network card.
+assign_roles_screen() {
+	ui_screen "$T_NET_TITLE" "$(step_label)"
+	if ((${#NIC_NAME[*]} == 0)); then
+		ui_footer "Esc: $T_BACK"
+		ui_text 5 $IC $IW "$T_NET_NONE" "$C_ERR"
+		ui_wait_esc
+		return 1
+	fi
+	ui_footer "$T_KEYS_NET"
+	net_row 5 "$C_LABEL" "$T_NET_CARD" "$T_NET_MAC" "$T_NET_LINK" \
+		"$T_NET_ADDR" "$T_NET_ROLE" "$T_NET_DOMAIN"
+	NET_SEL=${NET_SEL:-0}
+}
+
+# vlan_add asks for a VLAN ID and adds the VLAN interface vlan<ID> on the
+# network card of the selected row; the installer creates it at once, so
+# that link state and DHCP work on it.
+vlan_add() {
+	typeset _parent=${NIC_PARENT[NET_SEL]:-${NIC_NAME[NET_SEL]}} _i _p
+	ui_screen "$T_VLAN_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_FORM"
+	ui_text 5 $IC $IW "$(ui_fmt "$T_VLAN_QUESTION" $_parent)"
+	ui_form_reset
+	set -A FORM_LABEL -- "$T_VLAN_ID"
+	set -A FORM_VALUE -- ""
+	set -A FORM_CHECK -- check_vlan
+	ui_form 7 || return 0
+	_i=${#NIC_NAME[*]}
+	NIC_NAME[_i]=vlan${FORM_VALUE[0]}
+	NIC_PARENT[_i]=$_parent
+	NIC_VLAN[_i]=${FORM_VALUE[0]}
+	_p=0
+	while [[ ${NIC_NAME[_p]} != "$_parent" ]]; do ((_p += 1)); done
+	NIC_MAC[_i]=${NIC_MAC[_p]}
+	NIC_MODEL[_i]=$(ui_fmt "$T_VLAN_MODEL" ${NIC_VLAN[_i]} $_parent)
+	NIC_ROLE[_i]=none NIC_DHCP[_i]=0 NIC_LINK[_i]= NIC_ADDR[_i]= NIC_PORTS[_i]=
+	vlan_create ${NIC_NAME[_i]} $_parent ${NIC_VLAN[_i]}
+	NET_SEL=$_i
+}
+
+# has_vlan <if> succeeds if the network table has a VLAN on the interface.
+has_vlan() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_PARENT[_i]} == "$1" ]] && return 0
+		((_i += 1))
+	done
+	return 1
+}
+
+# row_of <if> prints the row of an interface in the network table.
+row_of() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_NAME[_i]} == "$1" ]] && { print $_i; return; }
+		((_i += 1))
+	done
+}
+
+# aggr_free prints the network cards a link aggregation can take: those
+# without a VLAN that belong to no other one.
+aggr_free() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ -n ${NIC_VLAN[_i]}${NIC_PORTS[_i]} ]] ||
+			has_vlan ${NIC_NAME[_i]} || print ${NIC_NAME[_i]}
+		((_i += 1))
+	done
+}
+
+# aggr_add lets the user choose the network cards of a link aggregation and
+# creates it at once, so that link state, DHCP and VLANs work on it. Its
+# row replaces those of the cards and keeps the role of the selected one.
+# Fails if the interface cannot be created; its cards are free again then.
+aggr_add() {
+	typeset _aggr=aggr0 _i _if _ports _role=${NIC_ROLE[NET_SEL]} _mac _n=0
+	while [[ -n $(row_of $_aggr) ]]; do
+		((_n += 1))
+		((_n < 10)) || return 1
+		_aggr=aggr$_n
+	done
+	aggr_choose ${NIC_NAME[NET_SEL]} || return 0
+	_ports=$AGGR_PORTS
+	[[ " $_ports " == *" ${NIC_NAME[NET_SEL]} "* ]] || _role=none
+	_i=$(row_of ${_ports%% *})
+	_mac=${NIC_MAC[_i]}
+	for _if in $_ports; do
+		row_remove $(row_of $_if)
+	done
+	_i=${#NIC_NAME[*]}
+	NIC_NAME[_i]=$_aggr
+	NIC_MAC[_i]=$_mac
+	NIC_MODEL[_i]= NIC_PORTS[_i]=$_ports
+	NIC_PARENT[_i]= NIC_VLAN[_i]=
+	NIC_ROLE[_i]=$_role NIC_DHCP[_i]=0 NIC_LINK[_i]= NIC_ADDR[_i]=
+	NET_SEL=$_i
+	aggr_create $_aggr $_mac $_ports && return 0
+	aggr_remove $_i
+	return 1
+}
+
+# aggr_choose <if> shows the free network cards with a mark for each; <if>
+# is marked at first. Leaves the marked ones, at least two, in AGGR_PORTS;
+# fails on Esc.
+aggr_choose() {
+	typeset _i=0 _n _sel=0 _if _mark _colour _error=
+	set -A _card -- $(aggr_free)
+	_n=${#_card[*]}
+	while ((_i < _n)); do
+		_on[_i]=0
+		[[ ${_card[_i]} == "$1" ]] && _on[_i]=1 _sel=$_i
+		((_i += 1))
+	done
+	ui_screen "$T_AGGR_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_AGGR"
+	ui_text 5 $IC $IW "$T_AGGR_QUESTION"
+	ui_text $((ROWS - 4)) $IC $IW "$T_AGGR_SWITCH" "$C_WARN"
+	while :; do
+		_i=0 AGGR_PORTS=
+		while ((_i < _n)); do
+			_mark="[ ]" _colour=$C_TEXT _if=$(row_of ${_card[_i]})
+			if ((_on[_i])); then
+				_mark="[x]"
+				AGGR_PORTS="$AGGR_PORTS ${_card[_i]}"
+			fi
+			((_i == _sel)) && _colour=$C_SEL
+			ui_text $((7 + _i)) $IC $IW " $_mark $(
+				ui_pad 9 "${_card[_i]}")$(
+				ui_pad 20 "${NIC_MAC[_if]}")${NIC_MODEL[_if]}" "$_colour"
+			((_i += 1))
+		done
+		AGGR_PORTS=${AGGR_PORTS# }
+		ui_text $((ROWS - 3)) $IC $IW "$_error" "$C_ERR"
+		ui_key
+		_error=
+		case $KEY in
+		up)	((_sel > 0)) && ((_sel -= 1));;
+		down)	((_sel < _n - 1)) && ((_sel += 1));;
+		" ")	((_on[_sel] = 1 - _on[_sel]));;
+		enter)	[[ $AGGR_PORTS == *" "* ]] && return 0
+			_error=$T_AGGR_TWO;;
+		esc)	return 1;;
+		esac
+	done
+}
+
+# aggr_remove <index> removes a link aggregation; its network cards return
+# to the network table.
+aggr_remove() {
+	typeset _if _ports=${NIC_PORTS[$1]}
+	row_remove $1
+	for _if in $_ports; do
+		nic_add $_if
+	done
+	NET_SEL=$(row_of ${_ports%% *})
+}
+
+# Per-row arrays of the network cards, link aggregations and VLANs.
+NIC_ARRAYS="NIC_NAME NIC_PARENT NIC_VLAN NIC_PORTS NIC_MAC NIC_MODEL NIC_ROLE NIC_DHCP
+NIC_LINK NIC_ADDR NIC_MODE NIC_IP NIC_PREFIX NIC_GW NIC_IP6 NIC_GW6"
+
+# row_remove <index> removes a row of the network table, with its interface
+# if the installer created it.
+row_remove() {
+	typeset _i=$1 _n=$((${#NIC_NAME[*]} - 1)) _a
+	((${NIC_DHCP[_i]} == 1)) && dhcp_stop ${NIC_NAME[_i]}
+	[[ -n ${NIC_VLAN[_i]}${NIC_PORTS[_i]} ]] && if_destroy ${NIC_NAME[_i]}
+	while ((_i < _n)); do
+		for _a in $NIC_ARRAYS; do
+			eval "$_a[_i]=\${$_a[_i + 1]:-}"
+		done
+		((_i += 1))
+	done
+	for _a in $NIC_ARRAYS; do
+		eval "unset $_a[_n]"
+	done
+	((NET_SEL >= _n)) && NET_SEL=$((_n - 1))
+	return 0
+}
+
+# destroy_all removes the interfaces the installer created, the VLANs
+# before the link aggregations below them.
+destroy_all() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ -n ${NIC_VLAN[_i]} ]] && if_destroy ${NIC_NAME[_i]}
+		((_i += 1))
+	done
+	_i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ -n ${NIC_PORTS[_i]} ]] && if_destroy ${NIC_NAME[_i]}
+		((_i += 1))
+	done
+}
+
+# --- Addresses ----------------------------------------------------------
+
+# configure_addresses asks for every used card whether it gets its address
+# by DHCP or a fixed one. Esc goes back to the previous used card.
+configure_addresses() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		if [[ ${NIC_ROLE[_i]} == none ]]; then
+			((_i += 1))
+		elif configure_address $_i; then
+			((_i += 1))
+		else
+			_i=$(previous_used $_i) || return 1
+		fi
+	done
+}
+
+# previous_used <index> prints the index of the previous card with a role.
+previous_used() {
+	typeset _i=$(($1 - 1))
+	while ((_i >= 0)); do
+		[[ ${NIC_ROLE[_i]} != none ]] && echo $_i && return 0
+		((_i -= 1))
+	done
+	return 1
+}
+
+# configure_address <index> sets NIC_MODE (dhcp or static), NIC_IP,
+# NIC_PREFIX and NIC_GW of one card, for a fixed address also NIC_IP6 (with
+# prefix) and NIC_GW6. The gateway is optional; the internal
+# card has none, because the default route of its routing domain leaves
+# through the external card.
+configure_address() {
+	typeset _i=$1 _addr _dhcp _f
+	while :; do
+		ui_screen "$T_ADDR_TITLE" "$(step_label)"
+		ui_footer "$T_KEYS_MENU"
+		ui_text 5 $IC $IW "$(ui_fmt "$T_ADDR_QUESTION" "${NIC_NAME[_i]}" \
+			"$(role_label ${NIC_ROLE[_i]})")"
+		_addr=$(nic_inet ${NIC_NAME[_i]})
+		_dhcp=$T_ADDR_DHCP_NONE
+		[[ -n $_addr ]] && _dhcp=$(ui_fmt "$T_ADDR_DHCP" "$_addr")
+		ui_text $((ROWS - 4)) $IC $IW "$(address_hint ${NIC_ROLE[_i]})" \
+		    "$C_WARN"
+		set -A MENU_ITEMS -- "$_dhcp" "$T_ADDR_STATIC"
+		case ${NIC_MODE[_i]:-} in
+		dhcp)	MENU_SEL=0;;
+		static)	MENU_SEL=1;;
+		*)	MENU_SEL=0
+			[[ -z $_addr ]] && MENU_SEL=1;;
+		esac
+		ui_menu 7 $IC 50 || return 1
+		if ((MENU_SEL == 0)); then
+			NIC_MODE[_i]=dhcp
+			return 0
+		fi
+
+		ui_form_reset
+		set -A FORM_LABEL -- "$T_ADDR_IP" "$T_ADDR_PREFIX"
+		set -A FORM_VALUE -- "${NIC_IP[_i]:-}" "${NIC_PREFIX[_i]:-24}"
+		set -A FORM_CHECK -- check_ipv4 check_prefix_mask
+		if [[ ${NIC_ROLE[_i]} != int ]]; then
+			FORM_LABEL[2]=$T_ADDR_GW
+			FORM_VALUE[2]=${NIC_GW[_i]:-}
+			FORM_CHECK[2]=check_ipv4_optional
+		fi
+		_f=${#FORM_LABEL[*]}
+		FORM_LABEL[_f]=$T_ADDR_IP6
+		FORM_VALUE[_f]=${NIC_IP6[_i]:-}
+		FORM_CHECK[_f]=check_ipv6_card
+		if [[ ${NIC_ROLE[_i]} != int ]]; then
+			FORM_LABEL[_f + 1]=$T_ADDR_GW6
+			FORM_VALUE[_f + 1]=${NIC_GW6[_i]:-}
+			FORM_CHECK[_f + 1]=check_ipv6_gateway
+		fi
+		MASK_ROW=10
+		show_mask ${FORM_VALUE[1]}
+		ui_footer "$T_KEYS_FORM"
+		if ui_form 12; then
+			NIC_MODE[_i]=static
+			NIC_IP[_i]=${FORM_VALUE[0]}
+			NIC_PREFIX[_i]=${FORM_VALUE[1]}
+			NIC_GW[_i]= NIC_IP6[_i]= NIC_GW6[_i]=
+			[[ ${NIC_ROLE[_i]} != int ]] && NIC_GW[_i]=${FORM_VALUE[2]:-}
+			if [[ -n ${FORM_VALUE[_f]} ]]; then
+				NIC_IP6[_i]=$(ipv6_short "${FORM_VALUE[_f]%/*}")/${FORM_VALUE[_f]#*/}
+				[[ -n ${FORM_VALUE[_f + 1]:-} ]] &&
+					NIC_GW6[_i]=$(ipv6_short "${FORM_VALUE[_f + 1]}")
+			fi
+			return 0
+		fi
+	done
+}
+
+# address_hint <role> prints what the address of a card with this role is
+# for.
+address_hint() {
+	case $1 in
+	mgmt|all)	print -r -- "$T_ADDR_HINT_MGMT";;
+	int)		print -r -- "$T_ADDR_HINT_INT";;
+	ext|svc)	print -r -- "$T_ADDR_HINT_EXT";;
+	esac
+}
+
+# show_mask <prefix> shows in the row MASK_ROW which netmask the prefix
+# length of an address form gives.
+show_mask() {
+	ui_text $MASK_ROW $IC $IW \
+	    "$(ui_fmt "$T_ADDR_MASK" $1 $(int_ipv4 $(prefix_mask $1)))"
+}
+
+# check_prefix_mask checks a prefix length of an address form and updates
+# the netmask shown above the form.
+check_prefix_mask() {
+	check_prefix "$1" && show_mask "$1"
+}
+
+# --- System and administrator -------------------------------------------
+
+# default_dns [role] prints the name servers the card of the role received
+# by DHCP; nothing without a card or lease.
+default_dns() {
+	typeset _i=
+	[[ -n ${1:-} ]] && _i=$(nic_of $1)
+	[[ -n $_i ]] && echo $(dhcp_nameservers ${NIC_NAME[_i]})
+}
+
+# default_domain prints the search domain received by DHCP.
+default_domain() {
+	sed -nE 's/^(search|domain)[[:space:]]+([^[:space:]]+).*/\2/p' \
+		/etc/resolv.conf 2>/dev/null | sed -n 1p
+}
+
+# configure_system asks host name, domain, name and time servers, time zone
+# and HTTP proxy. With a card in routing domain 1 it asks the name servers of
+# both routing domains.
+configure_system() {
+	typeset _s=0 _p=0 _r _line _i _n
+	ui_screen "$T_SYS_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_FORM"
+	ui_form_reset
+	set -A FORM_LABEL -- "$T_SYS_HOST"
+	set -A FORM_VALUE -- "${SYS_HOST:-gateos}"
+	set -A FORM_CHECK -- check_hostname
+	FORM_LABEL[1]=$T_SYS_DOMAIN
+	FORM_VALUE[1]=${SYS_DOMAIN:-$(default_domain)}
+	FORM_CHECK[1]=check_domain
+	FORM_LABEL[2]=$T_SYS_DNS
+	FORM_VALUE[2]=${SYS_DNS_RDOMAIN0:-$(default_dns $(role_card MGMT))}
+	FORM_CHECK[2]=check_dns
+	if roles_use_rdomain1; then
+		FORM_LABEL[2]=$T_SYS_DNS_RDOMAIN0
+		FORM_CHECK[2]=check_dns_required
+		FORM_LABEL[3]=$T_SYS_DNS_RDOMAIN1
+		FORM_VALUE[3]=${SYS_DNS_RDOMAIN1:-$(default_dns $(role_card EXT))}
+		FORM_CHECK[3]=check_dns_required
+		FORM_FROM[3]=2
+		_s=1
+	fi
+	FORM_LABEL[_s + 3]=$T_SYS_NTP
+	FORM_VALUE[_s + 3]=${SYS_NTP:-}
+	FORM_CHECK[_s + 3]=check_ntp
+	FORM_LABEL[_s + 4]=$T_SYS_TZ
+	FORM_VALUE[_s + 4]=${SYS_TZ:-$DEFAULT_TIMEZONE}
+	FORM_CHECK[_s + 4]=check_timezone
+	FORM_LABEL[_s + 5]=$T_SYS_PROXY
+	FORM_VALUE[_s + 5]=${SYS_PROXY:-}
+	FORM_CHECK[_s + 5]=check_proxy
+	# The parent proxy of an extension takes the HTTP proxy as default.
+	set -A PARENT_EXTENSION
+	_i=0
+	while ((_i < ${#EXTENSION_NAME[*]})); do
+		if ((${EXTENSION_SEL[_i]} == 1)) && extension_has_parent $_i; then
+			_n=$((_s + 6 + _p))
+			PARENT_EXTENSION[_p]=$_i
+			FORM_LABEL[_n]=$(extension_parent_label $_i)
+			FORM_VALUE[_n]=${EXTENSION_PARENT[_i]:-}
+			FORM_CHECK[_n]=check_parent
+			FORM_FROM[_n]=$((_s + 5))
+			((_p += 1))
+		fi
+		((_i += 1))
+	done
+	_r=$((14 + _s + _p))
+	for _line in "$T_SYS_HINT" "$T_SYS_HINT_DOMAIN" "$T_SYS_HINT_DNS" \
+	    "$T_SYS_HINT_NTP" "$T_SYS_PROXY_HINT" "$T_SYS_PARENT_HINT"; do
+		if [[ $_line == "$T_SYS_HINT_DNS" ]]; then
+			((_s)) || continue
+		fi
+		if [[ $_line == "$T_SYS_PARENT_HINT" ]]; then
+			((_p)) || continue
+		fi
+		ui_text $_r $IC $IW "$_line"
+		((_r += 1))
+	done
+	ui_form 5 || return 1
+	SYS_HOST=${FORM_VALUE[0]}
+	SYS_DOMAIN=${FORM_VALUE[1]}
+	SYS_DNS_RDOMAIN0=${FORM_VALUE[2]}
+	SYS_DNS_RDOMAIN1=
+	((_s)) && SYS_DNS_RDOMAIN1=${FORM_VALUE[3]}
+	SYS_NTP=${FORM_VALUE[_s + 3]}
+	SYS_TZ=${FORM_VALUE[_s + 4]}
+	SYS_PROXY=${FORM_VALUE[_s + 5]}
+	_i=0
+	while ((_i < _p)); do
+		EXTENSION_PARENT[PARENT_EXTENSION[_i]]=${FORM_VALUE[_s + 6 + _i]}
+		((_i += 1))
+	done
+}
+
+# role_card <MGMT|INT|EXT> prints the role of the card that carries the
+# given role (mgmt, int, ext, svc or all), before conf_build has set CARDS.
+role_card() {
+	typeset CARDS
+	CARDS=$(conf_cards)
+	card_of $1
+}
+
+# roles_use_rdomain1 succeeds if a card has a role in routing domain 1.
+roles_use_rdomain1() {
+	typeset _i=0
+	while ((_i < ${#NIC_ROLE[*]})); do
+		[[ ${NIC_ROLE[_i]} != none &&
+		    $(card_rdomain ${NIC_ROLE[_i]}) == 1 ]] && return 0
+		((_i += 1))
+	done
+	return 1
+}
+
+# configure_admin asks the administrator; only the bcrypt hash of the
+# password is kept (ADMIN_HASH), with cost 12, the default auth.bcrypt_cost
+# of the extensions, which create their accounts from the same hash.
+configure_admin() {
+	ui_screen "$T_ADM_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_FORM"
+	ui_form_reset
+	set -A FORM_LABEL -- "$T_ADM_USER" "$T_ADM_PASS" "$T_ADM_PASS2"
+	set -A FORM_VALUE -- "${ADMIN_USER:-admin}" "" ""
+	set -A FORM_SECRET -- 0 1 1
+	set -A FORM_CHECK -- check_user check_password check_password_repeat
+	ui_text 11 $IC $IW "$(ui_fmt "$T_ADM_HINT" $MIN_PASSWORD)"
+	ui_text 12 $IC $IW "$T_ADM_HINT_ROOT"
+	ui_text 13 $IC $IW "$T_ADM_HINT_KEYBOARD"
+	ui_form 5 || return 1
+	ADMIN_USER=${FORM_VALUE[0]}
+	ADMIN_HASH=$(encrypt -b 12 -- "${FORM_VALUE[1]}") || return 1
+	FORM_VALUE[1]= FORM_VALUE[2]=
+}
+
+# configure_access asks the access lists: the hosts that may manage the
+# system and, for each selected extension with an access list, the
+# clients of its services. Defaults are the networks of the roles.
+configure_access() {
+	typeset _i=0 _f=1
+	set -A ACCESS_EXTENSION
+	conf_build || return 1
+	ui_screen "$T_ACC_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_FORM"
+	ui_form_reset
+	FORM_LABEL[0]=$T_ACC_MGMT
+	FORM_VALUE[0]=${ACL_MGMT:-$(role_network MGMT)}
+	[[ -n ${FORM_VALUE[0]} ]] || FORM_VALUE[0]=$(dhcp_network MGMT)
+	FORM_CHECK[0]=check_acl
+	while ((_i < ${#EXTENSION_NAME[*]})); do
+		if ((${EXTENSION_SEL[_i]} == 1)) && extension_has_acl $_i; then
+			ACCESS_EXTENSION[_f]=$_i
+			FORM_LABEL[_f]=$(extension_acl_label $_i)
+			FORM_VALUE[_f]=${EXTENSION_ACL[_i]:-$(extension_acl_default $_i)}
+			FORM_CHECK[_f]=check_acl
+			((_f += 1))
+		fi
+		((_i += 1))
+	done
+	ui_text $((5 + _f + 3)) $IC $IW "$T_ACC_HINT"
+	ui_text $((5 + _f + 4)) $IC $IW "$T_ACC_EXAMPLE"
+	ui_text $((5 + _f + 6)) $IC $IW "$T_ACC_LOCKOUT1" "$C_WARN"
+	ui_text $((5 + _f + 7)) $IC $IW "$T_ACC_LOCKOUT2" "$C_WARN"
+	ui_form 5 || return 1
+	ACL_MGMT=$(acl_pf "${FORM_VALUE[0]}")
+	_f=1
+	while ((_f < ${#FORM_VALUE[*]})); do
+		EXTENSION_ACL[ACCESS_EXTENSION[_f]]=$(acl_pf "${FORM_VALUE[_f]}")
+		((_f += 1))
+	done
+}
+
+# dhcp_network <MGMT|INT|EXT> prints the network that the card of the role
+# received by DHCP as address/prefix; nothing without a lease.
+dhcp_network() {
+	typeset _i _role _line _ip= _mask=
+	_role=$(role_card $1)
+	[[ -n $_role ]] || return 0
+	_i=$(nic_of $_role)
+	[[ ${NIC_MODE[_i]} == dhcp ]] || return 0
+	ifconfig ${NIC_NAME[_i]} 2>/dev/null | while read _line; do
+		set -- $_line
+		[[ $1 == inet && $3 == netmask ]] || continue
+		print $(int_ipv4 $(($(ipv4_int $2) & $4)))/$(mask_prefix $4)
+		break
+	done
+}
+
+# mask_prefix <netmask> prints the prefix length of a netmask in the
+# hexadecimal form of ifconfig (0xffffff00).
+mask_prefix() {
+	typeset _m=$(($1)) _n=0
+	while ((_n < 32 && (_m & 0x80000000))); do
+		((_n += 1))
+		((_m = (_m << 1) & 0xffffffff))
+	done
+	print $_n
+}
+
+# --- Second node ----------------------------------------------------------
+
+# choose_mode asks whether the system stands alone or joins a pair.
+choose_mode() {
+	typeset _i=0
+	ui_screen "$T_MODE_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_MENU"
+	ui_text 5 $IC $IW "$T_MODE_CHOOSE"
+	ui_text 11 $IC $IW "$T_MODE_HINT1"
+	ui_text 12 $IC $IW "$T_MODE_HINT2"
+	ui_text 13 $IC $IW "$T_MODE_HINT3"
+	set -A MENU_ITEMS -- "$T_MODE_SINGLE" "$T_MODE_SECOND"
+	MENU_SEL=0
+	[[ $MODE == second ]] && MENU_SEL=1
+	ui_menu 7 $IC 50 || return 1
+	if ((MENU_SEL == 1)); then
+		MODE=second
+		return 0
+	fi
+	[[ $MODE == single ]] && return 0
+	# The placeholders of a second node are no defaults of a single system.
+	MODE=single
+	unset SYS_HOST SYS_DOMAIN SYS_NTP SYS_PROXY SYS_TZ SYS_DNS_RDOMAIN0 \
+	    SYS_DNS_RDOMAIN1 ADMIN_USER ADMIN_HASH ACL_MGMT EXTENSION_ACL NIC_MODE \
+	    NIC_IP NIC_PREFIX NIC_GW NIC_IP6 NIC_GW6
+	while ((_i < ${#NIC_NAME[*]})); do
+		[[ ${NIC_ROLE[_i]} == sync ]] && NIC_ROLE[_i]=none
+		((_i += 1))
+	done
+	return 0
+}
+
+# configure_join asks the pairing code and, without a card of its own between
+# the nodes, the address of this node and of the first one in the management
+# network. Every other value comes from the first node at the first start;
+# until then second_defaults applies.
+configure_join() {
+	typeset _i
+	_i=$(nic_of sync)
+	JOIN_LINK=${_i:+${NIC_NAME[_i]}}
+	ui_screen "$T_JOIN_TITLE" "$(step_label)"
+	ui_footer "$T_KEYS_FORM"
+	ui_form_reset
+	if [[ -n $JOIN_LINK ]]; then
+		set -A FORM_LABEL -- "$T_JOIN_CODE"
+		set -A FORM_VALUE -- "${JOIN_CODE:-}"
+		set -A FORM_CHECK -- check_code
+	else
+		set -A FORM_LABEL -- "$T_JOIN_CODE" "$T_JOIN_OWN" "$T_ADDR_PREFIX" \
+		    "$T_JOIN_FIRST"
+		set -A FORM_VALUE -- "${JOIN_CODE:-}" "${JOIN_IP:-}" \
+		    "${JOIN_PREFIX:-24}" "${JOIN_FIRST:-}"
+		set -A FORM_CHECK -- check_code check_ipv4 check_prefix check_first
+	fi
+	ui_text 13 $IC $IW "$T_JOIN_HINT1"
+	ui_text 14 $IC $IW "$T_JOIN_HINT2"
+	ui_form 6 || return 1
+	JOIN_CODE=${FORM_VALUE[0]}
+	JOIN_IP=${FORM_VALUE[1]:-}
+	JOIN_PREFIX=${FORM_VALUE[2]:-}
+	JOIN_FIRST=${FORM_VALUE[3]:-}
+	second_defaults
+}
+
+# check_first <address> accepts the address of the first node: another one
+# in the network of this node.
+check_first() {
+	check_ipv4 "$1" || return 1
+	CHECK_ERROR=$T_ERR_FIRST
+	[[ $1 != "${FORM_VALUE[1]}" ]] && ipv4_in_network "$1" \
+	    "$(int_ipv4 $(($(ipv4_int ${FORM_VALUE[1]}) & $(prefix_mask ${FORM_VALUE[2]}))))/${FORM_VALUE[2]}"
+}
+
+# second_defaults sets the values a second node has until it is paired. The
+# addresses of 192.0.2.0/24 are reserved for documentation and exist
+# nowhere, so the access lists permit nobody; the password is random and
+# shown to nobody. The first node replaces all of it, and gatectl removes
+# the account.
+second_defaults() {
+	typeset _i=0 _nowhere=192.0.2.1
+	while ((_i < ${#NIC_NAME[*]})); do
+		NIC_MODE[_i]=dhcp NIC_IP[_i]= NIC_PREFIX[_i]= NIC_GW[_i]= NIC_IP6[_i]= NIC_GW6[_i]=
+		if [[ -z $JOIN_LINK && ${NIC_ROLE[_i]} == @(mgmt|all) ]]; then
+			NIC_MODE[_i]=static
+			NIC_IP[_i]=$JOIN_IP
+			NIC_PREFIX[_i]=$JOIN_PREFIX
+		fi
+		((_i += 1))
+	done
+	SYS_HOST=gateos-second SYS_DOMAIN= SYS_NTP= SYS_PROXY=
+	SYS_TZ=$DEFAULT_TIMEZONE
+	SYS_DNS_RDOMAIN0=$_nowhere SYS_DNS_RDOMAIN1=
+	roles_use_rdomain1 && SYS_DNS_RDOMAIN1=$_nowhere
+	ACL_MGMT=$_nowhere
+	_i=0
+	while ((_i < ${#EXTENSION_NAME[*]})); do
+		EXTENSION_ACL[_i]=$_nowhere
+		EXTENSION_PARENT[_i]=
+		((_i += 1))
+	done
+	ADMIN_USER=setup
+	ADMIN_HASH=$(encrypt -b 12 -- "$(dd if=/dev/urandom bs=64 count=1 2>/dev/null |
+	    sha256 -q)") || return 1
+}
+
+# --- Language and summary ------------------------------------------------
+
+choose_language() {
+	ui_screen "Sprache / Language" "$(step_label)"
+	ui_footer "Hoch/Runter, Enter    Up/Down, Enter    Esc: OpenBSD"
+	ui_text 10 $IC $IW "Die Tastaturbelegung folgt der Sprache (Deutsch: de)."
+	ui_text 11 $IC $IW "The keyboard layout follows the language (English: us)."
+	ui_text 13 $IC $IW "Esc: Menü des OpenBSD-Installers / OpenBSD installer menu"
+	set -A MENU_ITEMS -- "Deutsch" "English"
+	MENU_SEL=${LANG_SEL:-0}
+	ui_menu 6 $IC 30 || return 1
+	LANG_SEL=$MENU_SEL
+	if ((MENU_SEL == 0)); then
+		. $GATEOS/text.de
+		LANG_CODE=de
+		KEYBOARD=de
+	else
+		. $GATEOS/text.en
+		LANG_CODE=en
+		KEYBOARD=us
+	fi
+	keyboard_set $KEYBOARD
+}
+
+# keyboard_set <layout> switches the console keyboard; the response file
+# passes the layout on to the installed system.
+keyboard_set() {
+	[[ ${GATEOS_TEST:-0} == 1 ]] && return
+	kbd "$1" >/dev/null 2>&1
+}
+
+
+# summary_address <index> describes the address configuration of a card.
+summary_address() {
+	if [[ ${NIC_MODE[$1]} == dhcp ]]; then
+		ui_out "DHCP"
+	else
+		ui_out "${NIC_IP[$1]}/${NIC_PREFIX[$1]}"
+	fi
+}
+
+# summary_extra <index> prints the gateway of a card with a fixed address, if
+# any, for a second summary line.
+summary_extra() {
+	[[ ${NIC_MODE[$1]} == dhcp ]] && return
+	[[ -n ${NIC_GW[$1]:-} ]] && ui_out "Gateway ${NIC_GW[$1]}"
+}
+
+# proxy_display <proxy> prints the proxy with a hidden password, or "-".
+proxy_display() {
+	if [[ -z $1 ]]; then
+		print -- -
+	elif [[ $1 == *@* ]]; then
+		print -r -- "${1%%:*}:***@${1##*@}"
+	else
+		print -r -- "$1"
+	fi
+}
+
+# summary_access <row> <label> <list> shows an access list in the summary.
+summary_access() {
+	ui_text $1 $((IC + 2)) $((IW - 2)) "$(ui_pad 27 "$2")$3"
+}
+
+# summary_cards <row> lists the used cards from the given row on, with
+# gateway on a second line, and sets SUM_ROW to the next free row.
+summary_cards() {
+	typeset _i=0 _extra
+	SUM_ROW=$1
+	while ((_i < ${#NIC_NAME[*]})); do
+		if [[ ${NIC_ROLE[_i]} != none ]]; then
+			ui_text $SUM_ROW $((IC + 2)) $((IW - 2)) "$(
+				ui_pad 9 "${NIC_NAME[_i]}")$(
+				ui_pad 15 "$(role_label ${NIC_ROLE[_i]})")$(
+				ui_pad 4 "$(role_domain ${NIC_ROLE[_i]})")$(
+				[[ $MODE == second ]] || summary_address $_i)"
+			((SUM_ROW += 1))
+			[[ $MODE == second ]] || _extra=$(summary_extra $_i)
+			if [[ -n ${_extra:-} ]]; then
+				ui_text $SUM_ROW $((IC + 30)) $((IW - 30)) "$_extra"
+				((SUM_ROW += 1))
+			fi
+			if [[ $MODE != second && ${NIC_MODE[_i]} == static && -n ${NIC_IP6[_i]:-} ]]; then
+				ui_text $SUM_ROW $((IC + 11)) $((IW - 11)) "$(
+					ui_pad 19 "IPv6")${NIC_IP6[_i]}"
+				((SUM_ROW += 1))
+				if [[ -n ${NIC_GW6[_i]:-} ]]; then
+					ui_text $SUM_ROW $((IC + 11)) $((IW - 11)) "$(
+						ui_pad 19 "$T_ADDR_GW6")${NIC_GW6[_i]}"
+					((SUM_ROW += 1))
+				fi
+			fi
+			_extra=
+		fi
+		((_i += 1))
+	done
+}
+
+# show_summary shows the summary on two pages, so that every value is
+# visible before the installation starts: the system values first, then the
+# network and the access lists. Esc on the second page returns to the first.
+show_summary() {
+	while :; do
+		summary_system || return 1
+		summary_network && return 0
+	done
+}
+
+# summary_system shows the first page; returns 1 on Esc.
+summary_system() {
+	typeset _r _i
+	ui_screen "$(ui_fmt "$T_SUM_PAGE" 1 2)" "$(step_label)"
+	ui_footer "$T_KEYS_NEXT"
+	summary_line 5 "$T_SUM_LANG" "$T_SUM_LANG_VALUE"
+	summary_line 6 "$T_SUM_DISK" "$(disk_line $TARGET_I)"
+	if [[ $MODE == second ]]; then
+		summary_line 7 "$T_MODE_TITLE" "$T_MODE_SECOND"
+		if [[ -n $JOIN_LINK ]]; then
+			summary_line 8 "$T_JOIN_OVER" "$T_ROLE_SYNC ($JOIN_LINK)"
+		else
+			summary_line 8 "$T_JOIN_OVER" "$T_ROLE_MGMT"
+			summary_line 9 "$T_JOIN_OWN" "$JOIN_IP/$JOIN_PREFIX"
+			summary_line 10 "$T_JOIN_FIRST" "$JOIN_FIRST"
+		fi
+		ui_text 12 $IC $IW "$T_JOIN_SUM_HINT"
+		ui_wait
+		return
+	fi
+	summary_line 8 "$T_SYS_HOST" "$SYS_HOST.$SYS_DOMAIN"
+	summary_line 9 "$T_SYS_TZ" "$SYS_TZ"
+	if [[ -n ${SYS_DNS_RDOMAIN1:-} ]]; then
+		summary_line 10 "$T_SYS_DNS_RDOMAIN0" "$SYS_DNS_RDOMAIN0"
+		summary_line 11 "$T_SYS_DNS_RDOMAIN1" "$SYS_DNS_RDOMAIN1"
+	else
+		summary_line 10 "$T_SUM_DNS" "${SYS_DNS_RDOMAIN0:--}"
+	fi
+	summary_line 12 "$T_SUM_NTP" "${SYS_NTP:--}"
+	summary_line 13 "$T_ADM_TITLE" "$ADMIN_USER"
+	summary_line 14 "$T_SUM_PROXY" "$(proxy_display "$SYS_PROXY")"
+	_r=15
+	_i=0
+	while ((_i < ${#EXTENSION_NAME[*]})); do
+		if ((${EXTENSION_SEL[_i]} == 1)) && extension_has_parent $_i; then
+			summary_line $_r "$(extension_parent_label $_i)" \
+			    "$(proxy_display "${EXTENSION_PARENT[_i]:-}")"
+			((_r += 1))
+		fi
+		((_i += 1))
+	done
+	ui_wait
+}
+
+# summary_network shows the second page with the cards, the access lists
+# and the warning; Enter starts the installation, Esc returns 1.
+summary_network() {
+	typeset _i=0 _r
+	ui_screen "$(ui_fmt "$T_SUM_PAGE" 2 2)" "$(step_label)"
+	ui_footer "$T_KEYS_START"
+	ui_text 5 $IC $IW "$T_SUM_NET" "$C_LABEL"
+	summary_cards 6
+	_r=$SUM_ROW
+	if [[ $MODE != second ]]; then
+		ui_text $((_r + 1)) $IC $IW "$T_ACC_TITLE" "$C_LABEL"
+		summary_access $((_r + 2)) "$T_ACC_MGMT" "$ACL_MGMT"
+		((_r += 3))
+		while ((_i < ${#EXTENSION_NAME[*]})); do
+			if ((${EXTENSION_SEL[_i]} == 1)) && extension_has_acl $_i; then
+				summary_access $_r "$(extension_acl_label $_i)" \
+				    "${EXTENSION_ACL[_i]}"
+				((_r += 1))
+			fi
+			((_i += 1))
+		done
+	fi
+	ui_text $((_r + 1)) $IC $IW "$(ui_fmt "$T_SUM_START" ${DISK_NAME[TARGET_I]})" \
+		"$C_WARN"
+	ui_wait
+}
+
+summary_line() {
+	ui_text $1 $IC 24 "$2" "$C_LABEL"
+	ui_text $1 $((IC + 24)) $((IW - 24)) "$3"
+}
+
+# --- Installation -------------------------------------------------------
+
+# run_install writes the response file, runs install.sub with it and
+# configures the installed system.
+run_install() {
+	typeset _pid
+	INSTALL_START=$SECONDS
+	ui_screen "$T_INST_TITLE" "$(step_label)"
+	ui_footer ""
+	if [[ ${GATEOS_TEST:-0} == 1 ]]; then
+		install_test
+		return 1
+	fi
+	if [[ -z $MEDIUM$MEDIUM_CD ]]; then
+		install_end "$T_INST_NOMEDIUM" "$C_ERR" :
+		return 1
+	fi
+	if ! conf_build || ! answers_write $ANSWERS; then
+		install_end "$(ui_fmt "$T_INST_FAILED" $ANSWERS)" "$C_ERR" :
+		return 1
+	fi
+	dhcp_stop_all
+	install_network
+	ui_text 5 $IC $IW "$T_INST_RUNNING"
+	rm -f /tmp/ai/ai.done
+	# fw_update of install.sub uses the proxy; install.sub also writes it
+	# into rc.firsttime for fw_update and syspatch at the first boot.
+	(
+		[[ -n ${HTTP_PROXY:-} ]] && export http_proxy=http://$HTTP_PROXY
+		exec /install -af $ANSWERS
+	) </dev/null >$INSTALL_LOG 2>&1 &
+	_pid=$!
+	install_watch $_pid
+	wait $_pid
+	if [[ ! -f /tmp/ai/ai.done ]]; then
+		install_end "$(ui_fmt "$T_INST_FAILED" $INSTALL_LOG)" "$C_ERR" \
+			install_log_tail
+		return 1
+	fi
+	install_background system_prepare || return 1
+	install_background system_configure || return 1
+	install_background system_flush || return 1
+	install_end "$T_INST_DONE" "$C_OK" install_done
+}
+
+# install_background <function> runs a step of the installation in the
+# background with the progress display and its output in the log.
+install_background() {
+	typeset _pid
+	$1 >>$INSTALL_LOG 2>&1 &
+	_pid=$!
+	install_watch $_pid
+	wait $_pid && return 0
+	install_end "$(ui_fmt "$T_INST_FAILED" $INSTALL_LOG)" "$C_ERR" \
+		install_log_tail
+	return 1
+}
+
+# install_test writes the response file and the configuration files of a
+# system to $TARGET instead of installing.
+install_test() {
+	mkdir -p $TARGET$CONF_ETC
+	if conf_build && answers_write $ANSWERS && conf_install; then
+		install_end "$(ui_fmt "$T_INST_TEST" $TARGET)" "$C_OK" :
+	else
+		install_end "$(ui_fmt "$T_INST_FAILED" $TARGET)" "$C_ERR" :
+	fi
+}
+
+# install_done shows the completed progress and the access notes.
+install_done() {
+	progress_done
+	if [[ $MODE == second ]]; then
+		ui_text $((ROW_BAR + 2)) $IC $IW "$T_JOIN_DONE1"
+		ui_text $((ROW_BAR + 3)) $IC $IW "$T_JOIN_DONE2"
+		return
+	fi
+	access_show $((ROW_BAR + 2))
+	access_lists $ACCESS_ROW
+	access_dhcp && ui_text $((9 + LOG_LINES)) $IC $IW "$T_ACCESS_DHCP_NOTE" \
+	    "$C_WARN"
+}
+
+# install_end <message> <colour> <view> shows the result below the view (a
+# function drawing progress or log) and waits for Enter. Space opens the
+# whole installation log.
+install_end() {
+	INSTALL_END=$SECONDS
+	while :; do
+		ui_screen "$T_INST_TITLE" "$(step_label)"
+		$3
+		ui_text $((8 + LOG_LINES)) $IC $IW "$1" "$2"
+		progress_footer "$T_KEYS_END"
+		while ui_key; [[ $KEY != enter && $KEY != " " ]]; do :; done
+		[[ $KEY == enter ]] && return
+		log_view
+	done
+}
+
+# install_network configures the network of the installer, so that
+# fw_update of install.sub reaches the internet, directly or through the
+# HTTP proxy. It uses the card of the role through which the installed
+# system reaches the internet (update_rdomain), with DHCP or with its
+# static address, gateway and the DNS servers. The installer has no routing
+# domains; the card is configured in routing domain 0. A second node has no
+# way to the internet before it is paired.
+install_network() {
+	typeset _card _role=MGMT _if _gw _server _domain
+	[[ $MODE == second ]] && return 0
+	_domain=$(update_rdomain)
+	((_domain == 0)) || _role=EXT
+	_card=$(card_of $_role)
+	[[ -n $_card ]] || return 0
+	_if=$(card_if $_card)
+	if [[ $(card_var $_card MODE) == dhcp ]]; then
+		dhcp_start $_if
+	else
+		_gw=$(card_var $_card GW)
+		ifconfig $_if inet $(card_ip $_card)/$(card_var $_card PREFIX) up &&
+			[[ -n $_gw ]] && route -qn add -inet default $_gw >/dev/null
+	fi
+	[[ -n $(dns_servers $_domain) ]] || return 0
+	{
+		for _server in $(dns_servers $_domain); do
+			print "nameserver $_server"
+		done
+		print "lookup file bind"
+	} >/etc/resolv.conf
+}
+
+# dhcp_stop_all ends DHCP on the cards where the installer started it.
+dhcp_stop_all() {
+	typeset _i=0
+	while ((_i < ${#NIC_NAME[*]})); do
+		if [[ ${NIC_DHCP[_i]} == 1 ]]; then
+			dhcp_stop ${NIC_NAME[_i]}
+			NIC_DHCP[_i]=0
+		fi
+		((_i += 1))
+	done
+}
+
+cleanup() {
+	dhcp_stop_all
+	destroy_all
+	ui_restore
+}
+
+# --- Main ---------------------------------------------------------------
+
+# sequence sets the screens of the operating mode. The product is fixed.
+sequence() {
+	set -A SEQ -- choose_language show_hardware choose_disk
+	# A pair compares the state of a product; without one there is none.
+	has_product && set -A SEQ -- ${SEQ[*]} choose_mode
+	set -A SEQ -- ${SEQ[*]} assign_roles
+	if [[ $MODE == second ]]; then
+		set -A SEQ -- ${SEQ[*]} configure_join show_summary
+	else
+		set -A SEQ -- ${SEQ[*]} configure_addresses configure_system \
+		    configure_admin configure_access show_summary
+	fi
+	STEPS=${#SEQ[*]}
+}
+
+# main shows the screens of SEQ; each returns 0 to go on and 1 to go back.
+# After the summary the installation starts; Esc on the first screen leaves
+# to the menu of the OpenBSD installer.
+main() {
+	typeset _i=0
+	ui_init
+	trap 'cleanup; exit 1' INT TERM
+ if ! extensions_detect; then
+  cleanup
+  print -u2 "Missing or unexpected installation profile"
+  exit 1
+ fi
+	while :; do
+		sequence
+		STEP=$((_i + 1))
+		if ! ${SEQ[_i]}; then
+			((_i == 0)) && break
+			((_i -= 1))
+			continue
+		fi
+		if ((_i < STEPS - 1)); then
+			((_i += 1))
+			continue
+		fi
+		if run_install; then
+			cleanup
+			reboot
+		fi
+		break
+	done
+	cleanup
+}
+
+main

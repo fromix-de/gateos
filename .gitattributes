@@ -1,0 +1,2 @@
+# Scripts run on OpenBSD and need LF line endings.
+* text=auto eol=lf

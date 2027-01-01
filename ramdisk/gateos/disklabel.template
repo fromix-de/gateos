@@ -1,0 +1,6 @@
+/		1G	5%
+swap		1G-4G	5%
+/tmp		1G-4G	5%
+/usr		2G-6G	5%
+/usr/local	2G-8G	10%
+/var		4G-*	70%

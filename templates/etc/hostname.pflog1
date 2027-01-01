@@ -1,0 +1,4 @@
+# pflog1 receives the debug logs of pf.conf (log (to pflog1)). It is created
+# at boot but stays down, so nothing is logged. For debugging:
+#	ifconfig pflog1 up && tcpdump -nettti pflog1
+down

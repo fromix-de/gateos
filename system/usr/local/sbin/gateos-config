@@ -1,0 +1,821 @@
+#!/bin/ksh
+#
+# gateos-config writes the configuration of a gateOS system from
+# /etc/gateos/system.conf and /etc/gateos/node.conf (hardware of this
+# system); see lib.sh for both files. The
+# installer invokes it during initial setup only. Native files take
+# precedence after installation.
+#
+#	gateos-config [-r root] install	first configuration after the
+#					installation, then render
+#	gateos-config [-r root] render	write the configuration files
+#	gateos-config [-r root] vars	print the template variables as shell
+#					assignments, for the install scripts
+#					of the extensions
+#	gateos-config [-r root] check [system.conf]
+#					check a system.conf against node.conf;
+#					default: the current one
+#
+# -r works below another root directory; steps that need the running
+# system (accounts, services) are skipped then.
+
+umask 022
+ROOT=
+LIB=/usr/local/libexec/gateos/lib.sh
+ETC=/etc/gateos
+# First line of the files it writes: MARK for those it writes only at the
+# installation, MARK_PROFILE for /etc/profile, which follows the HTTP proxy.
+MARK="# Written by gateos-config at the installation; changes are kept."
+MARK_PROFILE="# Written by gateos-config; changes are overwritten."
+PROFILE_NEW=/etc/profile.gateos-new
+FIRSTBOOT=$ETC/firstboot
+# Lines around the jobs of system.conf in the crontab of root.
+CRON_BEGIN="# gateOS: begin of the jobs CRON_* of $ETC/system.conf"
+CRON_END="# gateOS: end of the jobs CRON_*"
+WORKDIR=
+
+. ${GATEOS_LIB:-$LIB} || exit 1
+
+fail() {
+	print -u2 -- "gateos-config: $*"
+	return 1
+}
+
+# --- Files ------------------------------------------------------------------
+
+# put <path> <mode> [keep] replaces the file below ROOT with standard input
+# if the content differs; owner root:wheel. With keep an existing file keeps
+# its mode.
+put() {
+	typeset _path=$ROOT$1 _mode=$2 _tmp
+	_tmp=$(mktemp "$WORKDIR/put.XXXXXXXXXX") || return 1
+	cat >"$_tmp" || return 1
+	if [[ -f $_path ]] && cmp -s "$_tmp" "$_path"; then
+		rm -f "$_tmp"
+		return 0
+	fi
+	[[ ${3:-} == keep && -f $_path ]] && _mode=$(stat -f %Lp "$_path")
+	mkdir -p "${_path%/*}" &&
+		install -S -o root -g wheel -m "$_mode" "$_tmp" "$_path" ||
+		return 1
+	rm -f "$_tmp"
+	print "gateos-config: wrote $1"
+}
+
+# remove_written <path> removes a file that gateos-config wrote before (its
+# first line is MARK or MARK_PROFILE).
+remove_written() {
+	[[ -f $ROOT$1 ]] || return 0
+	case $(sed -n 1p "$ROOT$1") in
+	"$MARK"|"$MARK_PROFILE")	;;
+	*)	return 0;;
+	esac
+	rm -f "$ROOT$1" || return 1
+	print "gateos-config: removed $1"
+}
+
+# set_line <path> <regex> [line] removes the lines of a file that match the
+# extended regular expression and appends the line, if given. A file whose
+# only matching line is already that line stays as it is, so the order of
+# the lines does not change. The file keeps its mode; a new file gets 644,
+# and none is created without a line.
+set_line() {
+	typeset _path=$1 _regex=$2
+	[[ -f $ROOT$_path || -n ${3:-} ]] || return 0
+	if [[ -n ${3:-} && -f $ROOT$_path ]] &&
+	    [[ $(grep -Ec -- "$_regex" "$ROOT$_path") == 1 ]] &&
+	    grep -Fqx -- "$3" "$ROOT$_path"; then
+		return 0
+	fi
+	{
+		[[ -f $ROOT$_path ]] && grep -Ev -- "$_regex" "$ROOT$_path"
+		[[ -n ${3:-} ]] && print -r -- "$3"
+	} | put "$_path" 644 keep
+}
+
+# --- Values of this node ----------------------------------------------------
+
+fqdn() {
+	print -r -- "$HOSTNAME_1${DOMAIN:+.$DOMAIN}"
+}
+
+# Marks the line of /etc/hosts that gateos-config owns.
+HOSTS_MARK='# gateos-config'
+
+# hosts_line prints the hosts(5) line of this node: its own address on the
+# management card (else the first card with a fixed address, else 127.0.0.1)
+# for its names. Programs that look up their own name at start, such as
+# Squid, then need no name server, which a routing domain may not reach.
+hosts_line() {
+	typeset _card _ip=
+	for _card in $(card_of MGMT) $CARDS; do
+		[[ $(card_var $_card MODE) == static ]] || continue
+		_ip=$(card_ip $_card)
+		break
+	done
+	print -r -- "${_ip:-127.0.0.1}	$(fqdn) $HOSTNAME_1	$HOSTS_MARK"
+}
+
+# card_mac <card> prints the hardware address of a card.
+card_mac() {
+	ifconfig $(card_var $1 IF) 2>/dev/null | sed -n 's/^[[:space:]]*lladdr //p'
+}
+
+# --- Template variables -----------------------------------------------------
+
+# tvar <name> <value> prints a variable in the format VAR_FORMAT: sed (a
+# command replacing @name@ by the value) or shell (an assignment).
+tvar() {
+	if [[ $VAR_FORMAT == shell ]]; then
+		print -r -- "$1=$(shell_quote "$2")"
+		return
+	fi
+	print -r -- "s|@$1@|$(print -r -- "$2" | sed -e 's/[\\&|]/\\&/g' -e '$!s/$/\\/')|g"
+}
+
+# template_vars prints all template variables (docs/TEMPLATES.md).
+template_vars() {
+	typeset _role _name
+	tvar HOSTNAME "$HOSTNAME_1"
+	tvar DOMAIN "${DOMAIN:-}"
+	tvar FQDN "$(fqdn)"
+	tvar DNS_SERVERS_RDOMAIN0 "${DNS_SERVERS_RDOMAIN0:-}"
+	tvar DNS_SERVERS_RDOMAIN1 "${DNS_SERVERS_RDOMAIN1:-}"
+	tvar NTP_SERVERS "${NTP_SERVERS:-}"
+	tvar TIMEZONE "$TIMEZONE"
+	tvar HTTP_PROXY "${HTTP_PROXY:+http://$HTTP_PROXY}"
+	tvar KEYBOARD "$KEYBOARD"
+	tvar ADMIN_USER "$ADMIN_USER"
+	tvar ROOT_DISK "$ROOT_DISK"
+	tvar OPENBSD_VERSION "$(uname -r)"
+	tvar EXTENSIONS "${EXTENSIONS:-}"
+	tvar PF_INCLUDES "$(pf_includes)"
+	for _name in $(set | sed -n 's/^\([A-Z0-9]*_ACL\)=.*/\1/p'); do
+		eval tvar $_name "\"\${$_name}\""
+	done
+	for _role in MGMT INT EXT; do
+		role_vars $_role $(card_of $_role)
+	done
+	tvar SERVICE_IFS "$(service_ifs)"
+}
+
+# service_ifs prints the interfaces of the roles INT and EXT for a rule of
+# pf.conf(5). pf(4) loads one rule per list entry, even for equal ones, so a
+# shared interface is named once.
+service_ifs() {
+	typeset _int=$(card_of INT) _ext=$(card_of EXT)
+	[[ -n $_int ]] && _int=$(card_if $_int)
+	[[ -n $_ext ]] && _ext=$(card_if $_ext)
+	if [[ -z $_int || -z $_ext || $_int == "$_ext" ]]; then
+		print -r -- "${_ext:-$_int}"
+	else
+		print -r -- "{ $_int, $_ext }"
+	fi
+}
+
+# role_vars <role> [card] prints the variables of a role; without a card they
+# are empty. Addresses are empty for a card with DHCP.
+role_vars() {
+	typeset _r=$1 _card=${2:-} _ip= _ip6= _prefix= _mask= _net= _gw= _service=
+	if [[ -n $_card && $(card_var $_card MODE) == static ]]; then
+		_ip=$(card_ip $_card)
+		_ip6=$(card_var $_card IP6_1)
+		_prefix=$(card_var $_card PREFIX)
+		_gw=$(card_var $_card GW)
+		_mask=$(int_ipv4 $(prefix_mask $_prefix))
+		_net=$(int_ipv4 $(($(ipv4_int $_ip) & $(prefix_mask $_prefix))))/$_prefix
+	fi
+	if [[ -n $_card ]]; then
+		_service="($(card_if $_card))"
+	fi
+	tvar ${_r}_IF "${_card:+$(card_if $_card)}"
+	tvar ${_r}_VLAN "${_card:+$(card_var $_card VLAN)}"
+	tvar ${_r}_MAC "${_card:+$(card_mac $_card)}"
+	tvar ${_r}_MODE "${_card:+$(card_var $_card MODE)}"
+	tvar ${_r}_RDOMAIN "${_card:+$(card_rdomain $_card)}"
+	tvar ${_r}_IP "$_ip"
+	tvar ${_r}_IP6 "$_ip6"
+	tvar ${_r}_PREFIX "$_prefix"
+	tvar ${_r}_NETMASK "$_mask"
+	tvar ${_r}_NETWORK "$_net"
+	tvar ${_r}_GW "$_gw"
+	tvar ${_r}_SERVICE_IP "$_ip"
+	tvar ${_r}_SERVICE_IP6 "$_ip6"
+	tvar ${_r}_SERVICE "$_service"
+}
+
+# pf_includes prints the include lines for PF: the rules of each extension that brings /etc/pf.d/<extension>.conf.
+pf_includes() {
+	typeset _extension
+	for _extension in ${EXTENSIONS:-}; do
+		[[ -f $ROOT$ETC/extensions/$_extension/templates/etc/pf.d/$_extension.conf ]] &&
+			print "include \"/etc/pf.d/$_extension.conf\""
+	done
+}
+
+# --- Rendering --------------------------------------------------------------
+
+render() {
+	render_system && render_network && render_services &&
+		render_cron && render_templates && render_access
+}
+
+# render_system writes host name, time zone and name servers.
+render_system() {
+	typeset _server
+	fqdn | put /etc/myname 644 || return 1
+	set_line /etc/hosts "$HOSTS_MARK\$" "$(hosts_line)" || return 1
+	[[ -f $ROOT/usr/share/zoneinfo/$TIMEZONE ]] ||
+		fail "unknown time zone $TIMEZONE" || return 1
+	if [[ $(readlink "$ROOT/etc/localtime" 2>/dev/null) != /usr/share/zoneinfo/$TIMEZONE ]]; then
+		ln -sf "/usr/share/zoneinfo/$TIMEZONE" "$ROOT/etc/localtime" || return 1
+		print "gateos-config: wrote /etc/localtime"
+	fi
+	render_dns
+}
+
+# render_dns lets each routing domain resolve names through a local unbound
+# on its own 127.0.0.1 (lo0, lo1): the instances unbound_0 and unbound_1 of
+# the rc.d script unbound, with /var/unbound/etc/unbound.<rdomain>.conf.
+# They start first among pkg_scripts, before the extensions; the base daemon
+# unbound stays off. /etc/resolv.conf, shared by all domains, then names
+# only 127.0.0.1, and resolvd no longer rewrites it. Without name servers
+# resolv.conf stays with resolvd (DHCP).
+render_dns() {
+	if [[ -z ${DNS_SERVERS_RDOMAIN0:-} ]]; then
+		set_line /etc/rc.conf.local '^resolvd_flags=' &&
+			unbound_off 1 && unbound_off 0
+		return
+	fi
+	{
+		print "nameserver 127.0.0.1"
+		print "lookup file bind"
+	} | put /etc/resolv.conf 644 &&
+	set_line /etc/rc.conf.local '^resolvd_flags=' resolvd_flags=NO ||
+		return 1
+	unbound_on 0 || return 1
+	if rdomain1_used; then
+		unbound_on 1 && pkg_scripts_first unbound_0 unbound_1
+	else
+		unbound_off 1 && pkg_scripts_first unbound_0
+	fi
+}
+
+# unbound_conf_file <rdomain> prints the configuration file of the resolver
+# of a routing domain.
+unbound_conf_file() {
+	print "/var/unbound/etc/unbound.$1.conf"
+}
+
+# unbound_on <rdomain> sets up the resolver of a routing domain: its
+# configuration, the instance unbound_<rdomain> (link to the rc.d script)
+# and its entries in rc.conf.local; render_dns puts it into pkg_scripts. The
+# resolver of domain 1 listens on lo1 (render_network).
+unbound_on() {
+	typeset _name=unbound_$1 _conf
+	_conf=$(unbound_conf_file $1)
+	unbound_conf $1 | put $_conf 644 || return 1
+	if [[ ! -L $ROOT/etc/rc.d/$_name ]]; then
+		ln -s unbound "$ROOT/etc/rc.d/$_name" || return 1
+	fi
+	set_line /etc/rc.conf.local "^${_name}_flags=" \
+	    "${_name}_flags=-c $_conf" || return 1
+	if (($1 != 0)); then
+		set_line /etc/rc.conf.local "^${_name}_rtable=" \
+		    "${_name}_rtable=$1" || return 1
+	fi
+}
+
+# unbound_off <rdomain> removes the resolver of a routing domain.
+unbound_off() {
+	typeset _name=unbound_$1
+	set_line /etc/rc.conf.local "^${_name}_(flags|rtable)=" &&
+		pkg_scripts_remove $_name &&
+		remove_written $(unbound_conf_file $1) || return 1
+	[[ -L $ROOT/etc/rc.d/$_name ]] || return 0
+	rm -f "$ROOT/etc/rc.d/$_name" || return 1
+	print "gateos-config: removed /etc/rc.d/$_name"
+}
+
+# unbound_conf <rdomain> prints unbound.conf(5) of the local resolver of a
+# routing domain: only 127.0.0.1, everything forwarded to the name servers
+# of the domain. No DNSSEC validation: internal zones below a signed public
+# zone would otherwise fail as bogus; the name servers are trusted.
+unbound_conf() {
+	typeset _server
+	print -r -- "$MARK"
+	print "server:"
+	print "	interface: 127.0.0.1"
+	print "	access-control: 127.0.0.0/8 allow"
+	if [[ $(dns_servers $1) == *:* ]]; then
+		print "	do-ip6: yes"
+	else
+		print "	do-ip6: no"
+	fi
+	print "	hide-identity: yes"
+	print "	hide-version: yes"
+	print "	module-config: \"iterator\""
+	print "	pidfile: \"/var/run/unbound.$1.pid\""
+	print ""
+	print "remote-control:"
+	print "	control-enable: no"
+	print ""
+	print "forward-zone:"
+	print "	name: \".\""
+	for _server in $(dns_servers $1); do
+		print "	forward-addr: $_server"
+	done
+}
+
+# pkg_scripts_first <script>... puts scripts, in this order, at the start of
+# pkg_scripts.
+pkg_scripts_first() {
+	typeset _list
+	_list=$(pkg_scripts_without "$@")
+	set_line /etc/rc.conf.local '^pkg_scripts=' "pkg_scripts=$*${_list:+ $_list}"
+}
+
+# pkg_scripts_remove <script> takes a script out of pkg_scripts.
+pkg_scripts_remove() {
+	typeset _list
+	_list=$(pkg_scripts_without $1)
+	if [[ -n $_list ]]; then
+		set_line /etc/rc.conf.local '^pkg_scripts=' "pkg_scripts=$_list"
+	else
+		set_line /etc/rc.conf.local '^pkg_scripts='
+	fi
+}
+
+# pkg_scripts_without <script>... prints pkg_scripts without these scripts.
+pkg_scripts_without() {
+	typeset _script _skip _list=
+	for _script in $(sed -n 's/^pkg_scripts=//p' "$ROOT/etc/rc.conf.local" \
+	    2>/dev/null); do
+		for _skip; do
+			[[ $_script == "$_skip" ]] && continue 2
+		done
+		_list="$_list $_script"
+	done
+	print -r -- "${_list# }"
+}
+
+# render_network writes hostname.if(5) of the cards, of the network cards
+# that carry only VLANs or belong to a link aggregation and mygate(5), and
+# removes such files written before that are no longer needed.
+render_network() {
+	typeset _card _wanted= _gw= _gw6= _f _if _aggr
+	for _card in $CARDS; do
+		hostname_if $_card | put /etc/hostname.$(card_if $_card) 640 ||
+			return 1
+		_wanted="$_wanted hostname.$(card_if $_card)"
+		[[ $(card_rdomain $_card) == 0 && -n $(card_var $_card GW) ]] &&
+			_gw=$(card_var $_card GW)
+		[[ $(card_rdomain $_card) == 0 ]] && _gw6=$_gw6$(card_gateway6 $_card)
+	done
+	# A network card without an untagged card role carries only VLANs; it
+	# needs to be up, without an address.
+	for _card in $CARDS; do
+		[[ -n $(card_var $_card VLAN) ]] || continue
+		_if=$(card_var $_card IF)
+		[[ " $_wanted " == *" hostname.$_if "* ]] && continue
+		{ print -r -- "$MARK"; aggr_lines $_if; print "up"; } |
+			put /etc/hostname.$_if 640 || return 1
+		_wanted="$_wanted hostname.$_if"
+	done
+	# The network cards of a link aggregation only need to be up. One that
+	# no card uses yet stays set up as well.
+	for _aggr in $(aggrs); do
+		for _if in $_aggr $(aggr_var $_aggr); do
+			[[ " $_wanted " == *" hostname.$_if "* ]] && continue
+			{ print -r -- "$MARK"; aggr_lines $_if; print "up"; } |
+				put /etc/hostname.$_if 640 || return 1
+			_wanted="$_wanted hostname.$_if"
+		done
+	done
+	# Loopback of routing domain 1: its 127.0.0.1 carries the resolver
+	# of that domain (render_dns).
+	if rdomain1_used; then
+		{
+			print -r -- "$MARK"
+			print "rdomain 1"
+			print "inet 127.0.0.1/8"
+			print "up"
+		} | put /etc/hostname.lo1 640 || return 1
+		_wanted="$_wanted hostname.lo1"
+	fi
+	for _f in "$ROOT"/etc/hostname.*; do
+		[[ -f $_f && " $_wanted " != *" ${_f##*/} "* ]] || continue
+		remove_written /etc/${_f##*/} || return 1
+	done
+	if [[ -n $_gw$_gw6 ]]; then
+		# netstart(8) skips an IPv4 address in mygate as soon as any interface
+		# uses DHCP, also one of routing domain 1; a command it always runs.
+		[[ -n $_gw ]] && network_dhcp && _gw="!route -qn add -inet default $_gw"
+		{
+			print -r -- "$MARK"
+			[[ -n $_gw ]] && print -r -- "$_gw"
+			[[ -n $_gw6 ]] && print -r -- "$_gw6"
+			true
+		} | put /etc/mygate 644
+	else
+		remove_written /etc/mygate
+	fi
+}
+
+# network_dhcp reports whether a card gets its address by DHCP.
+network_dhcp() {
+	typeset _card
+	for _card in $CARDS; do
+		[[ $(card_var $_card MODE) == dhcp ]] && return 0
+	done
+	return 1
+}
+
+# aggr_lines <if> prints the lines of hostname.if(5) that make an interface
+# a link aggregation; nothing for a network card.
+aggr_lines() {
+	typeset _if
+	[[ $1 == aggr* ]] || return 0
+	print "lladdr $(aggr_var $1 LLADDR)"
+	for _if in $(aggr_var $1); do
+		print "trunkport $_if"
+	done
+}
+
+# hostname_if <card> prints hostname.if(5) of a card. A gateway in routing
+# domain 0 goes to mygate(5); in another routing domain a route command in
+# hostname.if sets it.
+hostname_if() {
+	typeset _domain _gw
+	_domain=$(card_rdomain $1)
+	print -r -- "$MARK"
+	((_domain != 0)) && print "rdomain $_domain"
+	card_groups $1
+	[[ -n $(card_var $1 VLAN) ]] &&
+		print "parent $(card_var $1 IF) vnetid $(card_var $1 VLAN)"
+	aggr_lines $(card_if $1)
+	if [[ $(card_var $1 MODE) == dhcp ]]; then
+		print "inet autoconf"
+		print "up"
+		return
+	fi
+	print "inet $(card_ip $1)/$(card_var $1 PREFIX)"
+	[[ -n $(card_var $1 IP6_1) ]] &&
+		print "inet6 $(card_var $1 IP6_1)/$(card_var $1 PREFIX6)"
+	print "up"
+	_gw=$(card_var $1 GW)
+	[[ -n $_gw && $_domain != 0 ]] &&
+		print "!route -T $_domain -qn add -inet default $_gw"
+	_gw=$(card_gateway6 $1)
+	[[ -n $_gw && $_domain != 0 ]] &&
+		print "!route -T $_domain -qn add -inet6 default $_gw"
+	return 0
+}
+
+# card_gateway6 <card> prints the IPv6 gateway of a card, a link-local one
+# with the interface.
+card_gateway6() {
+	typeset _gw
+	_gw=$(card_var $1 GW6)
+	[[ -n $_gw ]] && is_linklocal6 "$_gw" && _gw=$_gw%$(card_if $1)
+	print -r -- "$_gw"
+}
+
+# card_groups <card> prints the interface groups of the roles of a card
+# (ifconfig group), so that ifconfig shows where an interface leads.
+card_groups() {
+	case $1 in
+	mgmt)	print "group MGMT";;
+	int)	print "group INT";;
+	ext)	print "group EXT";;
+	svc)	print "group INT group EXT";;
+	all)	print "group MGMT group INT group EXT";;
+	esac
+}
+
+# Services of the base system that an appliance does not need: audio and the
+# autoconfiguration of IPv6: only the administrator gives addresses.
+UNUSED_SERVICES="slaacd sndiod"
+
+# render_services switches off UNUSED_SERVICES and writes the time servers,
+# the routing domain of ntpd and /etc/profile (HTTP proxy, routing domain of
+# the update commands).
+render_services() {
+	typeset _domain _name
+	for _name in $UNUSED_SERVICES; do
+		set_line /etc/rc.conf.local "^${_name}_flags=" \
+			${_name}_flags=NO || return 1
+	done
+	if [[ -f $ROOT/etc/ntpd.conf ]]; then
+		ntpd_servers <"$ROOT/etc/ntpd.conf" | put /etc/ntpd.conf 644 keep ||
+			return 1
+	fi
+	_domain=$(ntp_rdomain)
+	if ((_domain == 0)); then
+		set_line /etc/rc.conf.local '^ntpd_rtable='
+	else
+		set_line /etc/rc.conf.local '^ntpd_rtable=' ntpd_rtable=$_domain
+	fi || return 1
+	render_profile
+}
+
+# render_cron keeps the cron jobs of system.conf in the crontab of root,
+# between CRON_BEGIN and CRON_END; the other lines of the crontab stay as
+# they are. crontab(1) installs it, so cron takes the change at once.
+render_cron() {
+	typeset _old= _new _jobs
+	if [[ -n $ROOT ]]; then
+		print "gateos-config: crontab skipped (-r)"
+		return 0
+	fi
+	if [[ -f /var/cron/tabs/root ]]; then
+		_old=$(crontab -u root -l) || return 1
+	fi
+	_jobs=$(cron_jobs)
+	_new=$(
+		print -r -- "$_old" | cron_other_lines
+		if [[ -n $_jobs ]]; then
+			print -r -- "$CRON_BEGIN"
+			print -r -- "$_jobs"
+			print -r -- "$CRON_END"
+		fi
+	)
+	[[ $_new == "$_old" ]] && return 0
+	print -r -- "$_new" | crontab -u root - || return 1
+	print "gateos-config: wrote the crontab of root"
+}
+
+# cron_other_lines copies a crontab from standard input to standard output
+# without the lines from CRON_BEGIN to CRON_END.
+cron_other_lines() {
+	typeset _line _skip=0
+	while IFS= read -r _line; do
+		if [[ $_line == "$CRON_BEGIN" ]]; then
+			_skip=1
+		elif [[ $_line == "$CRON_END" ]]; then
+			_skip=0
+		elif ((!_skip)); then
+			print -r -- "$_line"
+		fi
+	done
+}
+
+# ntpd_servers copies ntpd.conf from standard input to standard output and
+# puts the NTP servers in place of its first servers or server line; further
+# such lines are left out. Without NTP servers the server lines stay.
+# constraint and constraints lines are always left out: they need HTTPS to
+# outside servers, which a gateway in an isolated network rarely reaches,
+# and ntpd then never sets the clock.
+ntpd_servers() {
+	typeset _line _done=0 _server
+	while IFS= read -r _line; do
+		case $_line in
+		@(constraint|constraints)[" 	"]*) ;;
+		@(server|servers)[" 	"]*)
+			if [[ -z ${NTP_SERVERS:-} ]]; then
+				print -r -- "$_line"
+			elif ((!_done)); then
+				for _server in $NTP_SERVERS; do
+					print "servers $_server"
+				done
+			fi
+			_done=1;;
+		*)	print -r -- "$_line";;
+		esac
+	done
+	((_done)) && return
+	for _server in $NTP_SERVERS; do
+		print "servers $_server"
+	done
+}
+
+# render_profile writes /etc/profile for the login shells of root and the
+# administrator: the HTTP proxy and, if the way to the internet is in
+# another routing domain, aliases that run the update commands there. The
+# file may hold the password of the proxy, so only wheel may read it. A file
+# of the administrator stays; the new version is written next to it.
+render_profile() {
+	typeset _domain _command _file=/etc/profile
+	_domain=$(update_rdomain)
+	if [[ -z ${HTTP_PROXY:-} ]] && ((_domain == 0)); then
+		remove_written /etc/profile && remove_written $PROFILE_NEW
+		return
+	fi
+	if [[ -f $ROOT$_file && $(sed -n 1p "$ROOT$_file") != "$MARK_PROFILE" ]]; then
+		_file=$PROFILE_NEW
+		print "gateos-config: kept /etc/profile, it has local changes; new version: $_file"
+	else
+		remove_written $PROFILE_NEW || return 1
+	fi
+	{
+		print -r -- "$MARK_PROFILE"
+		if [[ -n ${HTTP_PROXY:-} ]]; then
+			print "# HTTP proxy for the connection to the internet."
+			print -r -- "export http_proxy=$(shell_quote "http://$HTTP_PROXY")"
+			print -r -- "export https_proxy=$(shell_quote "http://$HTTP_PROXY")"
+		fi
+		if ((_domain != 0)); then
+			print "# The way to the internet is in routing domain $_domain."
+			for _command in fw_update pkg_add syspatch sysupgrade; do
+				print "alias $_command='route -T $_domain exec $_command'"
+			done
+		fi
+	} | put $_file 640
+}
+
+# render_templates copies the templates into the system with the template
+# variables: first those of gateOS, then those of the extensions.
+render_templates() {
+	typeset _extension _sed=$WORKDIR/template.sed
+	VAR_FORMAT=sed template_vars >"$_sed" || return 1
+	templates_copy $ETC "$_sed" || return 1
+	for _extension in ${EXTENSIONS:-}; do
+		templates_copy $ETC/extensions/$_extension "$_sed" || return 1
+	done
+}
+
+# templates_copy <dir> <sed script> renders the files listed in
+# <dir>/templates.list from <dir>/templates. A new file gets mode 644,
+# hostname.if 640; an existing file keeps its mode.
+templates_copy() {
+	typeset _dir=$ROOT$1 _src _mode
+	[[ -s $_dir/templates.list ]] || return 0
+	while IFS= read -r _src; do
+		_mode=644
+		[[ $_src == etc/hostname.* ]] && _mode=640
+		sed -f "$2" "$_dir/templates/$_src" | put /$_src $_mode keep ||
+			return 1
+		grep -q '@[A-Z][A-Z0-9_]*@' "$ROOT/$_src" &&
+			print "gateos-config: unknown placeholder in /$_src"
+	done <"$_dir/templates.list"
+	return 0
+}
+
+# render_access writes the access notes in the language of this node, the
+# interfaces of the roles and the administrator for gateos-access.
+render_access() {
+	typeset _extension _card _role
+	{
+		cat "$ROOT$ETC/access.$LANGUAGE"
+		for _extension in ${EXTENSIONS:-}; do
+			[[ -f $ROOT$ETC/extensions/$_extension/access.$LANGUAGE ]] || continue
+			print
+			cat "$ROOT$ETC/extensions/$_extension/access.$LANGUAGE"
+		done
+	} | put $ETC/access 644 || return 1
+	put $ETC/access-header 644 <"$ROOT$ETC/access-header.$LANGUAGE" || return 1
+	put $ETC/reboot 644 <"$ROOT$ETC/reboot.$LANGUAGE" || return 1
+	{
+		for _role in MGMT INT EXT; do
+			_card=$(card_of $_role)
+			print "${_role}_IF=${_card:+$(card_if $_card)}"
+		done
+		print -r -- "ADMIN_USER=$(shell_quote "$ADMIN_USER")"
+	} | put $ETC/roles 644
+}
+
+# --- Installation -----------------------------------------------------------
+
+# install_system configures the installed system once: accounts, first boot,
+# boot messages; then render.
+install_system() {
+	install_accounts && install_firsttime && install_rc_local &&
+		install_tidy && render
+}
+
+# install_tidy removes the tables of translated file names, which mkhybrid
+# adds to each directory of the medium, and indexes the manual pages. The
+# installation does not depend on the index.
+install_tidy() {
+	find "$ROOT"/usr/local/sbin "$ROOT"/usr/local/libexec/gateos \
+	    "$ROOT"/usr/local/man "$ROOT$ETC" "$ROOT"/etc/signify \
+	    -name TRANS.TBL -type f -exec rm {} + || return 1
+	makewhatis "$ROOT"/usr/local/man || true
+	sync # a power failure now must not leave damaged files
+}
+
+# install_accounts sets the password of root and creates the administrator
+# with the password hash of system.conf, like install.sub does for its user.
+# The group gateadmin marks the personal administrator accounts that gatectl
+# manages for the web interface; members of wheel use doas with their own
+# password. The accounts then hold the hash, so it leaves system.conf, where it
+# would outlast every change of the password.
+install_accounts() {
+	if [[ -n $ROOT ]]; then
+		print "gateos-config: accounts skipped (-r)"
+		return 0
+	fi
+	[[ -n ${ADMIN_HASH:-} ]] || fail "no password hash for the administrator" || return
+	usermod -p "$ADMIN_HASH" root || return 1
+	grep -q '^gateadmin:' /etc/group || groupadd gateadmin || return 1
+	if ! id "$ADMIN_USER" >/dev/null 2>&1; then
+		useradd -m -k /etc/skel -g =uid -G wheel,gateadmin -L staff \
+		    -c "gateOS-Administrator" -s /bin/ksh -p "$ADMIN_HASH" "$ADMIN_USER" ||
+			return 1
+	fi
+	set_line /etc/doas.conf '^permit persist :wheel$' 'permit persist :wheel' ||
+		return 1
+	chmod 600 /etc/doas.conf || return 1
+	print -r -- "$ADMIN_USER" >/root/.forward
+	set_line $ETC/system.conf '^ADMIN_HASH=' || return 1
+	print "gateos-config: accounts root and $ADMIN_USER"
+}
+
+# install_firsttime moves rc.firsttime, written by install.sub, to
+# $FIRSTBOOT, which rc.local runs (libexec/gateos/firstboot): /etc/rc runs
+# rc.firsttime before the package daemons, so before the local resolvers
+# unbound_0 and unbound_1, and fw_update and syspatch could not resolve
+# their servers. On the way fw_update gets the routing domain of the
+# updates, and syspatch installs the binary patches instead of only listing
+# them. Kernel patches take effect with the next boot.
+install_firsttime() {
+	typeset _domain _exec=
+	[[ -f $ROOT/etc/rc.firsttime ]] || return 0
+	_domain=$(update_rdomain)
+	((_domain == 0)) || _exec="route -T $_domain exec "
+	firsttime_updates "$_exec" <"$ROOT/etc/rc.firsttime" |
+		put $FIRSTBOOT 600 || return 1
+	rm -f "$ROOT/etc/rc.firsttime" || return 1
+	print "gateos-config: moved /etc/rc.firsttime to $FIRSTBOOT"
+}
+
+# firsttime_updates <prefix> copies rc.firsttime from standard input to
+# standard output; fw_update gets the prefix, and the block that checks for
+# binary patches (from "set -A _KERNV" to "fi") becomes a syspatch call.
+# binary_patches is a function of libexec/gateos/firstboot.
+firsttime_updates() {
+	typeset _line _skip=0
+	while IFS= read -r _line; do
+		if ((_skip)); then
+			[[ $_line == fi ]] && _skip=0
+			continue
+		fi
+		case $_line in
+		/usr/sbin/fw_update)
+			print -r -- "$1/usr/sbin/fw_update";;
+		"set -A _KERNV"*)
+			print -r -- "binary_patches $1"
+			_skip=1;;
+		*)	print -r -- "$_line";;
+		esac
+	done
+}
+
+# install_rc_local lets rc.local run the first-boot script once and show the
+# access notes at each boot.
+install_rc_local() {
+	set_line /etc/rc.local '^/usr/local/libexec/gateos/firstboot$' \
+	    /usr/local/libexec/gateos/firstboot || return 1
+	# Takes back a change left unconfirmed by a restart, before the access
+	# notes are shown, and lets the outgoing rules follow the files of the
+	# services, which may have changed at the console.
+	set_line /etc/rc.local '^/usr/local/sbin/gatectl boot$' \
+	    '/usr/local/sbin/gatectl boot' || return 1
+	set_line /etc/rc.local '^/usr/local/sbin/gateos-access$' \
+	    /usr/local/sbin/gateos-access
+}
+
+# check [file] checks a system.conf together with node.conf of this system.
+check() {
+	(conf_load "${1:-$ROOT$ETC/system.conf}" "$ROOT$ETC/node.conf" && conf_check)
+}
+
+# --- Main -------------------------------------------------------------------
+
+load() {
+	conf_load "$ROOT$ETC/system.conf" "$ROOT$ETC/node.conf" && conf_check
+}
+
+main() {
+	typeset _command
+	while getopts r: _opt; do
+		case $_opt in
+		r)	ROOT=${OPTARG%/};;
+		*)	return 2;;
+		esac
+	done
+	shift $((OPTIND - 1))
+	_command=${1:-}
+	(($# > 0)) && shift
+	# Guard against accidental regeneration, not a privilege boundary.
+	case $_command in
+	install|render)
+		[[ ${GATEOS_INSTALLING:-} == yes ]] || {
+			print -u2 "Initial installation only. Local changes may exist. Edit native OpenBSD files directly."
+			return 1
+		};;
+	esac
+	case $_command in
+	install)	load && install_system;;
+	render)		load && render;;
+	vars)		load && VAR_FORMAT=shell template_vars;;
+	profile)	load && render_profile;;
+	check)		check "$@";;
+	*)		print -u2 "usage: gateos-config [-r root] vars|profile|check [file]"
+			return 2;;
+	esac
+}
+
+WORKDIR=$(mktemp -d /tmp/gateos-config.XXXXXXXXXX) || exit 1
+trap 'rm -rf "$WORKDIR"' EXIT
+main "$@"

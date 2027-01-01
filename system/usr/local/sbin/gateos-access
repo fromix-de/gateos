@@ -1,0 +1,96 @@
+#!/bin/ksh
+# gateos-access prints how the services of this gateOS system are reached:
+# the access notes of gateOS and of the installed extensions, with the IPv4
+# addresses of the cards of the roles. rc.local runs it at each boot, so
+# that the notes appear on the console above the login prompt.
+#
+# gateos-config writes the notes, the interfaces of the roles (roles; gatectl
+# names the carp interface of a pair there) and the administrator; the
+# installer writes the brand (BRAND). The installer passes the addresses as
+# MGMT_IP, INT_IP and EXT_IP and ACCESS_BODY=1, which leaves out the header
+# and the rules; otherwise the addresses are taken from the running system.
+
+ETC=${GATEOS_ETC:-/etc/gateos}
+RULE=========================================================================
+
+# card_address <card> prints the first IPv4 address of a card.
+card_address() {
+	[[ -n $1 ]] || return 0
+	ifconfig $1 2>/dev/null |
+		sed -n 's/^[[:space:]]*inet \([0-9.]*\) .*/\1/p' | sed -n 1p
+}
+
+. $ETC/roles || exit 1
+BRAND=gateOS
+[[ -f $ETC/brand ]] && . $ETC/brand
+: ${MGMT_IP:=$(card_address $MGMT_IF)}
+: ${INT_IP:=$(card_address $INT_IF)}
+: ${EXT_IP:=$(card_address $EXT_IF)}
+
+: ${CONFIG_IP:=$MGMT_IP}
+
+# access_body prints the notes with the addresses. @ADMIN_USER@ comes
+# first, so that "@ADMIN_USER@@@MGMT_IP@" works.
+access_body() {
+	sed -e "s|@ADMIN_USER@|$ADMIN_USER|g" \
+	    -e "s|@MGMT_IP@|${MGMT_IP:--}|g" \
+	    -e "s|@INT_IP@|${INT_IP:--}|g" \
+	    -e "s|@EXT_IP@|${EXT_IP:--}|g" \
+	    -e "s|@CONFIG_IP@|${CONFIG_IP:--}|g" $ETC/access | access_certificates
+}
+
+# access_certificates replaces a line "<label>@CERT_SHA256:<path>@" of the
+# notes with the SHA-256 fingerprint of the certificate in two lines, so
+# that the administrator can compare it with the browser at the first
+# login. Without the certificate (e.g. before the first start of the
+# service) the line is left out.
+access_certificates() {
+	typeset _line _prefix _path _fp
+	while IFS= read -r _line; do
+		case $_line in
+		*@CERT_SHA256:*@*)
+			_prefix=${_line%%@CERT_SHA256:*}
+			_path=${_line#*@CERT_SHA256:}
+			_path=${_path%%@*}
+			[[ -r $_path ]] || continue
+			_fp=$(openssl x509 -in "$_path" -noout -fingerprint \
+			    -sha256 2>/dev/null) || continue
+			_fp=${_fp#*=}
+			print -r -- "$_prefix$(print -r -- "$_fp" | cut -c1-48)"
+			print -r -- "$(print -r -- "$_prefix" | sed 's/./ /g')$(
+			    print -r -- "$_fp" | cut -c49-)";;
+		*)	print -r -- "$_line";;
+		esac
+	done
+}
+
+# reboot_notes prints the note of $ETC/reboot when syspatch has installed
+# patches since this boot: rc.firsttime runs syspatch at the first boot,
+# and a patched kernel takes effect only after a restart. /etc/rc writes
+# /var/run/dmesg.boot at each boot.
+reboot_notes() {
+	typeset _patch
+	[[ -f $ETC/reboot && -f /var/run/dmesg.boot ]] || return 0
+	for _patch in /var/syspatch/*; do
+		[[ -d $_patch && $_patch -nt /var/run/dmesg.boot ]] || continue
+		print
+		sed 's/^./ &/' $ETC/reboot
+		return 0
+	done
+}
+
+if [[ ${ACCESS_BODY:-0} == 1 ]]; then
+	access_body
+	exit
+fi
+print
+print -r -- "$RULE"
+sed -e "s|@BRAND@|$BRAND|g" -e "s|@FQDN@|$(hostname)|g" -e 's/^/ /' \
+    $ETC/access-header
+print -r -- "$RULE"
+print
+access_body | sed 's/^./ &/'
+reboot_notes
+print
+print -r -- "$RULE"
+print

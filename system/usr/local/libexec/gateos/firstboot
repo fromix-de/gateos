@@ -1,0 +1,47 @@
+#!/bin/ksh
+#
+# firstboot runs the first-boot script of the installation once, from
+# rc.local. install.sub writes it as /etc/rc.firsttime, which /etc/rc runs
+# before the package daemons; gateos-config moves it here so that it runs
+# after them, when the local resolvers (unbound_0, unbound_1) answer and
+# fw_update and syspatch can resolve their servers. Same procedure as
+# run_upgrade_script in /etc/rc: rename, run, mail the output to root, remove.
+
+SCRIPT=/etc/gateos/firstboot
+
+# binary_patches [prefix ...] installs the binary patches until none is
+# missing. One run of syspatch is not enough: it stops when a patch replaced
+# syspatch itself, and it leaves out without a message, with status 0, a
+# patch it could not download while listing. The prefix is the command that
+# selects the routing domain. Gives up after five runs, or after two without
+# a list from the mirror, and says so.
+binary_patches() {
+	typeset _run=0 _nolist=0 _open=
+	echo "Installing binary patches..."
+	while ((_run < 5)); do
+		((_run += 1))
+		"$@" /usr/sbin/syspatch
+		if _open=$("$@" /usr/sbin/syspatch -c); then
+			[[ -n $_open ]] || return 0
+		else
+			_open="unknown, no complete list from the mirror"
+			((_nolist += 1))
+			((_nolist < 2)) || break
+		fi
+		sleep 5
+	done
+	_open="Binary patches missing: $(print -r -- $_open). Run syspatch again."
+	print -r -- "$_open"
+	logger -t gateos -p daemon.err -- "$_open"
+	return 1
+}
+
+[[ -f $SCRIPT ]] || exit 0
+# A second node has no way to the internet before it is paired. The pairing
+# ends with a restart, which comes here again.
+[[ -f /etc/gateos/pair-join || -f /var/db/gatectl/pair/stage.json ]] && exit 0
+echo "running first-boot script"
+mv "$SCRIPT" "$SCRIPT.run" || exit 1
+. "$SCRIPT.run" 2>&1 | tee /dev/tty |
+	mail -Es "$(hostname) first boot output" root >/dev/null
+rm -f "$SCRIPT.run"

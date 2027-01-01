@@ -1,0 +1,34 @@
+#!/bin/ksh
+#
+# Installs syslogGate. The gateOS installer runs this script in a chroot of
+# the installed system; /tmp/gateos holds the packages, the bundle, the
+# variables of the installation (gateos-config vars) and the password hash
+# of the administrator.
+
+set -eu
+
+STAGE=/tmp/gateos
+HERE=$STAGE/extensions/sysloggate
+# Bundle of the product build (<identifier>-openbsd-amd64.tar.gz) and the
+# directory it unpacks to.
+BUNDLE=sysloggate-openbsd-amd64
+WEB_PORT=8443
+
+. $STAGE/variables
+. $HERE/extension.conf
+
+tar -xzf $HERE/$BUNDLE.tar.gz -C $HERE
+
+# The web interface listens on the management address of this node; with
+# DHCP on all addresses of the routing domain. The listeners for the senders
+# are set up in the web interface.
+CHROOT=yes SYSLOGGATE_SYSTEM=yes PKG_PATH=$STAGE/packages/ ADMIN_USER=$ADMIN_USER \
+	ADMIN_PASSWORD_HASH_FILE=$STAGE/admin.hash \
+	WEB_ADDRESS="${MGMT_IP:-0.0.0.0}${MGMT_IP6:+ $MGMT_IP6}" WEB_PORT=$WEB_PORT \
+	SYSLOG_CONF_ACTION=replace \
+	ksh $HERE/$BUNDLE/install.sh
+
+# syslog-ng serves the internal network in its routing domain.
+if [[ ${INT_RDOMAIN:-0} != 0 ]]; then
+	rcctl set sysloggate_ng rtable $INT_RDOMAIN
+fi

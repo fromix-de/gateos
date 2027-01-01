@@ -1,0 +1,4 @@
+patchGate
+  Weboberfläche              https://@CONFIG_IP@:8443/
+  Proxy-Server für Clients   @INT_IP@:3128
+  Zertifikat (SHA-256)       @CERT_SHA256:/var/db/patchgate/webui.crt@

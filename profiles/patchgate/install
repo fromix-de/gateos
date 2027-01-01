@@ -1,0 +1,47 @@
+#!/bin/ksh
+#
+# Installs patchGate. The gateOS installer runs this script in a chroot of
+# the installed system; /tmp/gateos holds the packages, the bundle, the
+# variables of the installation (gateos-config vars), the password hash
+# of the administrator and, if given, the parent proxy (parent.proxy).
+
+set -eu
+
+STAGE=/tmp/gateos
+HERE=$STAGE/extensions/patchgate
+# Bundle of the product build (<identifier>-openbsd-amd64.tar.gz) and the
+# directory it unpacks to.
+BUNDLE=patchgate-openbsd-amd64
+WEB_PORT=8443
+PROXY_PORT=3128
+
+. $STAGE/variables
+. $HERE/extension.conf
+
+tar -xzf $HERE/$BUNDLE.tar.gz -C $HERE
+
+# The addresses of the roles, with IPv6 one for each protocol.
+WEB_ADDRESS=${MGMT_IP:-0.0.0.0}${MGMT_IP6:+ $MGMT_IP6}
+PROXY_LISTEN=${INT_SERVICE_IP:+$INT_SERVICE_IP:}$PROXY_PORT${INT_SERVICE_IP6:+ [$INT_SERVICE_IP6]:$PROXY_PORT}
+
+# Parent proxy asked by the installer (parent.proxy, only when given).
+PARENT_PROXY=
+if [[ -f $HERE/parent.proxy ]]; then
+	PARENT_PROXY=$(<$HERE/parent.proxy)
+fi
+
+# The web interface listens on the management address of this node, the
+# proxy on the address of the internal role; with DHCP on all addresses of
+# the routing domain.
+CHROOT=yes PATCHGATE_SYSTEM=yes PKG_PATH=$STAGE/packages/ ADMIN_USER=$ADMIN_USER \
+	ADMIN_PASSWORD_HASH_FILE=$STAGE/admin.hash \
+	WEB_ADDRESS="$WEB_ADDRESS" WEB_PORT=$WEB_PORT \
+	PROXY_LISTEN="$PROXY_LISTEN" \
+	PARENT_PROXY=$PARENT_PROXY \
+	SQUID_CONF_ACTION=replace \
+	ksh $HERE/$BUNDLE/install.sh
+
+# Squid serves the internal network in its routing domain.
+if [[ ${INT_RDOMAIN:-0} != 0 ]]; then
+	rcctl set squid rtable $INT_RDOMAIN
+fi

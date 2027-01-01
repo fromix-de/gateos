@@ -1,0 +1,4 @@
+syslogGate
+  Web interface              https://@CONFIG_IP@:8443/
+  Syslog receiver            @INT_IP@:514 (UDP and TCP)
+  Certificate (SHA-256)      @CERT_SHA256:/var/db/sysloggate/webui.crt@

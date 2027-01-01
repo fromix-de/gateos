@@ -1,0 +1,635 @@
+.\" Copyright (c) 2027 FROMIX
+.\"
+.\" Part of gateOS, which is based on OpenBSD and not affiliated with the
+.\" OpenBSD project. License: see LICENSE.
+.\"
+.Dd January 1, 2027
+.Dt GATECTL 8
+.Os
+.Sh NAME
+.Nm gatectl
+.Nd control a gateOS appliance
+.Sh SYNOPSIS
+.Nm gatectl
+.Op Fl jn
+.Ar command
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+shows and changes the network, the access lists, the system settings,
+the backups and the updates of a gateOS appliance.
+It edits the configuration files of
+.Ox ,
+which remain the only place where the configuration is kept
+and may still be edited by hand.
+The web interface of the installed product uses the same program.
+.Pp
+.Nm
+must be run as root, for example with
+.Xr doas 1 .
+Services are controlled with
+.Xr rcctl 8 .
+.Pp
+Options can be written together, and the argument of an option may follow
+it directly:
+.Fl T0
+and
+.Fl T 0
+are the same.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl j
+Print JSON instead of tables.
+Known to
+.Cm show
+and
+.Cm update check .
+.It Fl n
+Check the change and show it, but do not apply it.
+.El
+.Pp
+A command that changes something shows the previous and the new state
+and asks before it applies the change.
+Changes that can cut off the access to the appliance become active at once
+but have to be confirmed, see
+.Sx CONFIRMATION .
+.Pp
+The commands are as follows:
+.Bl -tag -width Ds
+.It Xo
+.Cm show
+.Op Cm interfaces | routes | dns | access | accounts | outbound | ha | system | alarms | updates | sbom
+.Xc
+Show one part of the state, or all parts except
+.Cm updates
+and
+.Cm sbom .
+Several parts have a heading each.
+A change that waits for its confirmation stands first.
+.Bl -tag -width interfaces
+.It Cm interfaces
+Network interfaces with routing domain, address and roles.
+.It Cm routes
+Default gateways and static routes and the file that sets them.
+A gateway assigned by DHCP is shown as
+.Dq dhcp .
+.It Cm dns
+DNS servers of the system and, with a routing domain of their own,
+of the services.
+.It Cm access
+Sources that may reach the management access and the service of the product.
+.It Cm accounts
+Accounts with a login shell, their groups and the fingerprints of their
+SSH keys.
+Changes of the accounts are logged by
+.Xr syslogd 8 .
+.It Cm outbound
+Destinations the packet filter allows for the services of the appliance.
+.It Cm ha
+The other node of a pair, the shared addresses, the role of this node, the
+last contact and the result of the last comparison.
+.It Cm alarms
+States that need attention: a file system that is 90% full, a stopped
+service, an inactive packet filter, a clock without a time server, a network
+interface with a role or a link aggregation without a link and a log host
+that is not connected.
+.Xr cron 8
+looks for them every minute.
+An alarm begins after two minutes and ends after five minutes without the
+cause.
+Both are logged by
+.Xr syslogd 8 ;
+without a running product they are also mailed to root.
+.It Cm system
+Host name, version, time, time servers, log host and SNMP.
+.It Cm updates
+Installed versions and the last update.
+.It Cm sbom
+Bill of materials of the installed software in the format CycloneDX 1.6:
+the base system with its patches, packages, gateOS and the product with
+the modules they contain.
+.El
+.It Xo
+.Cm interface Ar name
+.Op Cm address Ar addr Ns / Ns Ar prefix | Cm dhcp
+.Op Cm address6 Ar addr Ns / Ns Ar prefix | Cm noaddress6
+.Op Cm rdomain Ar n
+.Op Cm role Ar role Ns Op , Ns Ar role
+.Op Cm gateway Ar addr
+.Op Cm gateway6 Ar addr
+.Op Cm dns Ar addr Ns Op , Ns Ar addr
+.Xc
+Configure a network interface.
+All values given together are one change.
+An interface that was not in use needs an address or
+.Cm dhcp .
+The role
+.Cm int
+receives the requests of the clients,
+.Cm ext
+leads to the internet.
+.Cm address6
+gives the interface an IPv6 address beside the IPv4 address and
+.Cm noaddress6
+removes it.
+The prefix has at least 64 bits.
+Addresses are never taken from router advertisements, and the system does not
+forward packets.
+.Cm gateway
+and
+.Cm gateway6
+set the default gateways of the routing domain; a link-local one is given with
+the interface, for example
+.Dq fe80::1%em1 .
+.Cm dns
+names the DNS servers of the services if the roles get a routing domain of
+their own.
+.It Cm interface Ar name Cm delete
+Take a network interface out of use.
+A link aggregation or VLAN is deleted; what is on it has to go first.
+.It Xo
+.Cm interface Cm aggr Ns Ar n
+.Cm ports Ar name Ns Op , Ns Ar name ...
+.Op Cm address Ar addr Ns / Ns Ar prefix | Cm dhcp | noaddress
+.Xc
+Create a link aggregation of one to eight network cards or change its cards,
+see
+.Xr aggr 4 .
+It uses LACP; the switch has to do the same on these ports.
+The cards must not be in use.
+The first one gives the aggregation its MAC address and stays in it until the
+aggregation is deleted.
+A change of the address interrupts the aggregation for some seconds.
+.It Xo
+.Cm interface Cm vlan Ns Ar id
+.Cm parent Ar name
+.Op Cm address Ar addr Ns / Ns Ar prefix | Cm dhcp | noaddress
+.Xc
+Create the VLAN
+.Ar id
+on a network card or a link aggregation, see
+.Xr vlan 4 .
+The other settings of
+.Cm interface
+can follow the address.
+.It Cm route add | change Oo Fl T Ar rdomain Oc Ar destination gateway
+Add or change a route.
+The destination is a network or
+.Cm default ,
+which has the protocol of the gateway.
+.It Cm route delete Oo Fl T Ar rdomain Oc Ar destination
+Delete a route.
+.Cm default
+is the one for IPv4, ::/0 that for IPv6.
+.It Cm dns Oo Fl T Ar rdomain Oc Ar server ...
+Set the DNS servers of the system (routing domain 0, the default)
+or of the services (routing domain 1).
+.It Cm access mgmt Ar source ...
+Replace the sources that may reach SSH and the web interface.
+A source is an IPv4 or IPv6 address or network.
+.It Cm access clients Ar source ...
+Replace the sources that may use the service of the product.
+.It Cm set hostname Ar host.domain
+Set the host name.
+.It Cm set timezone Ar zone
+Set the time zone, for example
+.Dq Europe/Berlin .
+.It Cm set ntp Oo Fl t Oc Ar server ...
+Set the time servers.
+A port cannot be given:
+.Xr ntpd 8
+always uses UDP port 123.
+With
+.Fl t
+they are marked as trusted:
+at boot
+.Xr ntpd 8
+then sets a slow clock at once, but never sets it back.
+The servers must be given as IP addresses,
+because names cannot be resolved yet when
+.Xr ntpd 8
+starts.
+NTP is not authenticated,
+so use this only with time servers on a protected network.
+Without
+.Fl t
+the mark is removed.
+.It Xo
+.Cm set syslog
+.Sm off
+.Cm udp | tcp | tls :// Ar host Op : Ar port
+.Sm on
+.Op Ar file
+.Xc
+Send the log messages to a log host.
+For TLS
+.Ar file
+holds the certificates of the certificate authority in PEM format;
+without it those of the system apply.
+.It Cm set syslog none
+Stop sending log messages.
+.It Cm set snmp Cm on | off
+Start or stop
+.Xr snmpd 8
+for monitoring systems and load or remove its packet filter rule.
+The service answers on the address of the management interface only
+and cannot change anything.
+Command lines of processes and the addresses in the tables of
+.Xr pf 4
+are always hidden.
+The settings below are kept while it is off.
+Switching off also works without an address or with changed packet filter rules.
+.It Cm set snmp source Ar addr Ns Oo / Ns Ar prefix Oc ...
+Monitoring systems that may ask.
+.It Xo
+.Cm set snmp user Ar name
+.Op Cm sha256 | sha384 | sha512
+.Xc
+User for SNMPv3.
+The passwords for the login and for the encryption with AES are asked for;
+an empty one keeps the stored one of the same user.
+.It Cm set snmp community
+Allow SNMPv2c, which does not encrypt anything.
+The community is asked for.
+.It Cm set snmp user | community none
+Remove the user, or stop allowing SNMPv2c.
+.It Cm set snmp port Ar number
+UDP port, 161 by default.
+.It Cm set snmp arp Cm on | off
+Offer the ARP table, off by default.
+.It Cm set snmp contact | location Ar text
+Contact and location that are reported.
+.It Cm set ssh key
+Accept only keys for the login over SSH, no passwords.
+An administrator must have signed in over SSH with a stored key before.
+The console and the web interface still accept the password.
+In a pair the setting applies to both nodes.
+.It Cm set ssh password
+Accept a key or a password again.
+.It Cm set backup server Ar user Ns @ Ns Ar host Ns Oo : Ns Ar port Oc Op Ar directory
+Set the server for the nightly full backup, which is transferred with
+.Xr sftp 1 .
+For another server its host key is read and shown; compare it before you
+confirm.
+.It Cm set backup hostkey Ar type key
+Record the host key of the server.
+No other one is accepted.
+.It Cm set backup passphrase
+Ask for the passphrase that opens the backups.
+Only a public key made from it is stored.
+.It Cm set backup hour Ar hour
+Start within this hour, 2 by default.
+.It Cm set backup keep Ar number
+Backups of this system that stay on the server, 14 by default;
+0 deletes none.
+.It Cm set backup on | off
+Switch the nightly backup on or off, off by default.
+In a pair the settings apply to both nodes, each of which has its own key.
+.It Cm set mirror Ar url
+Set the
+.Ox
+mirror of
+.Xr syspatch 8
+and
+.Xr pkg_add 1
+in
+.Pa /etc/installurl .
+.It Xo
+.Cm set proxy
+.Sm off
+.Op Ar user No @
+.Ar host : port
+.Sm on
+.Xc
+Fetch updates through an HTTP proxy, also those started on the command
+line, for which
+.Pa /etc/profile
+sets the environment.
+The password of
+.Ar user
+is asked for; empty input keeps the stored one.
+It is stored in
+.Pa /etc/gateos/system.conf .
+.It Cm set proxy none
+Fetch updates directly.
+.It Cm confirm
+Keep the change that is waiting for its confirmation.
+.It Cm rollback
+Take back the change that is waiting for its confirmation.
+Without one, take back the last change of the network after a question.
+This is possible once; afterwards there is no last change any more.
+.It Cm backup create Ar file
+Write an encrypted backup of the whole configuration to
+.Ar file .
+The passphrase is read from the terminal.
+.It Cm backup verify Ar file
+Check a backup and show its contents.
+.It Xo
+.Cm backup restore
+.Op Fl k
+.Ar file
+.Op Ar old Ns = Ns Ar new ...
+.Xc
+Restore a backup.
+.Ar old Ns = Ns Ar new
+maps the network interfaces of the backup to those of this machine.
+Files outside the backup follow the names of their accounts, whose numbers
+come from the backup.
+Files of accounts that are not in the backup go to root without the setuid
+and setgid bits.
+With
+.Fl k
+the SSH host keys and the web certificate of the backup and of this machine
+are replaced by new ones.
+.It Cm backup test
+Log in to the server of
+.Cm set backup
+and write and remove a small file there.
+.It Cm backup send
+Create a backup and transfer it to the server now.
+.It Cm backup rollback
+Return to the state before the last restore.
+.It Cm update check
+Show available patches and package updates.
+.It Cm update system
+Install patches with
+.Xr syspatch 8
+and package updates with
+.Xr pkg_add 1 .
+.It Cm update product Ar archive Pa SHA256.sig
+Verify a signed release of gateOS or of a product with
+.Xr signify 1
+and install it.
+The previous version is saved and restored if the installation fails.
+.It Cm update rollback
+Return to the version before the last product update.
+Changes made since then are lost.
+For gateOS only the programs and templates go back, the configuration is
+kept.
+.It Xo
+.Cm ha add
+.Op Fl l Ar interface
+.Ar host
+.Cm mgmt Ns | Ns Cm int Ns | Ns Cm ext Ns = Ns Ar address ...
+.Xc
+Prepare a second node with the given host name and its own address for each
+role, and print the code for it.
+Roles on one card share an address.
+A card with an IPv6 address needs a second one of the partner for it, given as
+.Ar role Ns = Ns Ar address
+as well.
+All cards with roles need a fixed address on this node.
+The code is valid for two hours and for one node.
+With
+.Fl l
+the nodes talk over a free network card that connects them directly,
+otherwise over the management network.
+Run again, the command replaces a node that has not been in contact yet.
+.It Cm ha join Fl l Ar interface | address
+Make this system the second node of the pair whose first node is reached
+over
+.Ar interface
+or at
+.Ar address .
+The code is read from the terminal.
+Rules, users, administrators, network and system settings are replaced by
+those of the first node, then the system restarts.
+This cannot be taken back; create a backup first.
+A new system joins with the mode
+.Dq Second node
+of the installer instead.
+.It Xo
+.Cm ha share
+.Op Fl v Ar vhid
+.Cm int Ns | Ns Cm ext Ns = Ns Ar address ...
+.Xc
+Share the addresses of the cards with the roles INT and EXT with the partner.
+The present addresses become shared
+.Xr carp 4
+addresses, so nothing changes for the clients;
+this node gets the given ones instead.
+For a card with IPv6 give an address of each protocol.
+To share an IPv6 address that was added later, end the sharing first.
+The number of the carp group is the last byte of the address, or counted from
+.Ar vhid .
+.It Cm ha unshare
+End the sharing.
+The addresses belong to the master alone, where the command has to run.
+.It Cm ha master Oo Fl f Oc Ar host
+Make the node with this host name the master now, without any wait.
+It is refused while the states of the nodes differ or are in conflict, unless
+.Fl f
+is given: the new master then works with its own state.
+Both nodes accept the command.
+The other node stays the backup and takes over if the master fails.
+Connections through the proxy end.
+.It Cm ha prefer Oo Fl w Ar minutes Oc Ar host | Cm none
+Set the preferred master on both nodes.
+After its return it takes the shared addresses back by itself, see
+.Sx HIGH AVAILABILITY .
+With
+.Cm none ,
+the default, the present master stays.
+.It Cm ha address Ar address
+Follow a new management address of the partner.
+Not needed with a card between the nodes.
+.It Cm ha resolve local | partner
+Decide a conflict after both nodes were changed: the state and the system
+settings of this node or those of the partner count.
+.It Cm ha leave
+End the pair on both nodes.
+The master keeps the shared addresses.
+Each keeps its configuration.
+If the partner cannot be reached, run the command there as well.
+.It Cm sync
+Let the packet filter allow the destinations that the services use.
+Run it after editing
+.Pa ntpd.conf ,
+.Pa syslog.conf ,
+.Pa smtpd.conf
+or
+.Pa unbound.conf
+by hand.
+.It Cm version
+Print the version of gateOS.
+.It Cm web
+Answer one request of the web interface on the standard input.
+.It Cm boot
+Take back a change that a restart interrupted, then
+.Cm sync .
+On a new second node, exchange the keys with the first one; the console asks
+for another code if this fails.
+Run by
+.Xr rc.local 8 .
+.El
+.Sh CONFIRMATION
+A change of the network or of the management access is active immediately.
+It is taken back automatically unless it is confirmed within 120 seconds.
+This also happens if the session that made the change is lost
+or the appliance restarts.
+.Pp
+To confirm, open a new SSH session and run
+.Nm
+.Cm confirm .
+The session has to begin after the change became active:
+it proves that the appliance can still be reached.
+A change of the management sources has to be confirmed from an address
+the new list permits.
+The local console does not depend on the network
+and may confirm in the same session;
+check first that the appliance can still be reached.
+.Sh HIGH AVAILABILITY
+Two nodes keep the state of the product equal: rules, users and the CA of the
+TLS inspection.
+The second node compares both states every minute over
+.Xr ssh 1 .
+The node with the older state adopts the newer one.
+If both were changed, nothing is overwritten until
+.Cm ha resolve .
+Nodes with different versions are not compared.
+.Pp
+Settings of the system changed with
+.Nm
+or the web interface are sent to the partner as well: DNS and time servers,
+time zone, log host, SNMP, source of the updates, access lists, routes and gateways,
+administrator accounts with their SSH keys.
+What does not reach the partner is repeated every minute.
+Changes made in the files by hand are reported as a difference, not sent.
+Host name, own addresses and roles of the cards belong to one node.
+.Pp
+With
+.Cm ha share
+one node serves the shared addresses and the other one takes over when it is
+gone, even with an outdated state; it then says so.
+A node that returns does not take the addresses back, unless it is the
+preferred master: it does so after the nodes have been equal without a break
+for the
+.Ar minutes
+given with
+.Cm ha prefer ,
+0 to 1440.
+The default is 5; with 0 it returns after the first equal comparison.
+If
+.Cm ha master
+gave the addresses to the other node, the preferred master stays the backup
+until its next start, a new
+.Cm ha master
+or
+.Cm ha prefer ,
+or a failure of the other node.
+After a start it competes only when the states are equal again.
+With a card between the nodes
+.Xr pfsync 4
+keeps the states of the packet filter equal.
+.Pp
+Each node has an account
+.Dq _gatepair
+for the other one.
+Its key works only from the address of the partner and can only run
+.Nm
+with a fixed argument.
+The code replaces the comparison of fingerprints: both nodes derive a
+one-time key from it, and the first node proves with it that its host key is
+genuine.
+.Sh FILES
+.Bl -tag -width "/etc/pf.d/outbound.conf" -compact
+.It Pa /etc/hostname.*
+Network interfaces, routing domains, roles and routes.
+.It Pa /var/db/gatectl/watch.json
+Alarms of the last run.
+.It Pa /etc/pf.conf
+Packet filter rules.
+.It Pa /etc/pf.d/outbound.conf
+Destinations of the services, written by
+.Cm sync .
+.It Pa /etc/pf.d/pair.conf
+Rules between the nodes of a pair, written by
+.Cm ha .
+.It Pa /etc/pf.d/snmp.conf
+Monitoring systems that may use SNMP, written by
+.Cm set snmp .
+.It Pa /etc/snmpd.conf
+Settings of
+.Xr snmpd 8 ,
+written by
+.Cm set snmp .
+.It Pa /etc/gateos/templates
+Templates of the installed version.
+.It Pa /etc/rc.local
+Runs
+.Nm
+.Cm boot .
+.It Pa /var/backups
+Files saved before a product update.
+.It Pa /var/db/gatectl
+Changes waiting for a confirmation and the last change;
+.Pa pair
+holds the keys and the record of the pair.
+.It Pa /var/gatepair
+Home of the account of the partner node.
+.El
+.Sh EXIT STATUS
+.Nm
+exits 0 on success, 1 if the command failed or was not agreed to,
+and 2 if it was called wrongly.
+.Sh EXAMPLES
+Add a route over SSH and confirm it from a new session:
+.Bd -literal -offset indent
+# gatectl route add 10.9.0.0/16 192.0.2.7
+change:        route 10.9.0.0/16 through 192.0.2.7 (rdomain 0)
+file:          /etc/hostname.vio0
+               + !route -qn add -inet 10.9.0.0/16 192.0.2.7
+confirmation:  within 120 seconds, otherwise taken back
+
+Apply? [y/N] y
+active:        route 10.9.0.0/16 through 192.0.2.7 (rdomain 0)
+until:         14:05:10, then taken back
+to keep it:    open a new SSH session and run gatectl confirm there
+.Ed
+.Pp
+Show what a new default route would change:
+.Pp
+.Dl # gatectl -n route change default 192.0.2.1
+.Pp
+Permit the management access from one network and one address:
+.Pp
+.Dl # gatectl access mgmt 192.0.2.0/24 198.51.100.7
+.Pp
+Install a release of gateOS:
+.Pp
+.Dl # gatectl update product gateos-openbsd-amd64.tar.gz SHA256.sig
+.Pp
+Prepare a second node that is connected to em3:
+.Pp
+.Dl # gatectl ha add -l em3 gate2 mgmt=192.0.2.12 int=198.51.100.12 ext=203.0.113.12
+.Pp
+Share the service addresses after the first comparison:
+.Pp
+.Dl # gatectl ha share int=198.51.100.11 ext=203.0.113.11
+.Sh SEE ALSO
+.Xr pkg_add 1 ,
+.Xr signify 1 ,
+.Xr ssh 1 ,
+.Xr carp 4 ,
+.Xr pfsync 4 ,
+.Xr hostname.if 5 ,
+.Xr pf.conf 5 ,
+.Xr rcctl 8 ,
+.Xr syspatch 8
+.Sh CAVEATS
+A link aggregation has to be connected to a switch:
+two systems with
+.Xr aggr 4
+that are connected directly can block each other's negotiation.
+Nodes that are separated on all networks may both be active.
+Connections through the proxy end when the other node takes over.
+.Xr pfsync 4
+keeps other connections only if the cards have the same names on both nodes.
+A backup does not contain the pairing; the pair has to be ended before a
+restore.
+The access lists can be changed only while the packet filter files
+follow the templates of gateOS.
+Files with local changes are left alone by an update;
+the new version is written next to them with the suffix
+.Pa .gateos-new .

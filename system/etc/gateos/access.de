@@ -1,0 +1,2 @@
+System
+  SSH-Zugang                 ssh @ADMIN_USER@@@MGMT_IP@

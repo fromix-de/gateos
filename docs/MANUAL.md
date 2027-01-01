@@ -118,11 +118,12 @@ one card, there is only domain 0 and this separation does not exist.
   [Troubleshooting](#troubleshooting).
 - the values you will be asked for: addresses, gateways, DNS servers, networks of the administrators and clients
 
-Compare the SHA-256 checksum of the medium with the published one and verify the signature of the checksum list. On an
-OpenBSD system the public key does both in one step:
+Compare the SHA-256 checksum of the medium with the published one and verify the signature of the checksum list. Each
+product has a key of its own (`fromix-gateos-1.pub`, `fromix-patchgate-1.pub`, `fromix-sysloggate-1.pub`), kept in the
+repository of the product under `keys`. On an OpenBSD system both are done in one step:
 
 ```sh
-signify -C -p fromix-gateos-1.pub -x SHA256.sig patchgate-1.0.0-amd64.iso
+signify -C -p fromix-patchgate-1.pub -x SHA256.sig patchgate-1.0.0-amd64.iso
 ```
 
 ### Procedure

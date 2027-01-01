@@ -119,10 +119,12 @@ Resolver. Liegen alle Rollen auf einer Karte, gibt es nur Domain 0 und diese Tre
 - bereitliegende Angaben: Adressen, Gateways, DNS-Server, Netze der Administratoren und Clients
 
 Vergleichen Sie die SHA-256-Prüfsumme des Mediums mit der veröffentlichten und prüfen Sie die Signatur der
-Prüfsummenliste. Auf einem OpenBSD-System geschieht beides mit dem öffentlichen Schlüssel in einem Schritt:
+Prüfsummenliste. Jedes Produkt hat einen eigenen Schlüssel (`fromix-gateos-1.pub`, `fromix-patchgate-1.pub`,
+`fromix-sysloggate-1.pub`), er liegt im Repository des Produkts unter `keys`. Auf einem OpenBSD-System geschieht beides
+in einem Schritt:
 
 ```sh
-signify -C -p fromix-gateos-1.pub -x SHA256.sig patchgate-1.0.0-amd64.iso
+signify -C -p fromix-patchgate-1.pub -x SHA256.sig patchgate-1.0.0-amd64.iso
 ```
 
 ### Ablauf

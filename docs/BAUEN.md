@@ -77,7 +77,7 @@ ksh build/build.sh package VERSION
 Es gibt ein Updatepaket für alle Systeme. Es enthält die Vorlagen aller Profile, `install.sh` übernimmt davon nur die des
 installierten.
 
-Das Verzeichnis `out/package` auf den getrennten OpenBSD-Signierrechner bringen und dort signieren. Das Skript signiert nur, wenn alle Dateien zur Prüfsummenliste passen; ebenso für das Medium in `out/release`:
+Das Verzeichnis `out/package` auf den getrennten OpenBSD-Signierrechner bringen und dort signieren. Das Skript signiert nur, wenn alle Dateien zur Prüfsummenliste passen; ebenso für das Medium in `out/release`. Ein Release trägt genau eine Liste: Updatepaket und Medium eines Produkts kommen mit zusammengeführter `SHA256` in ein Verzeichnis und werden mit dem Schlüssel dieses Produkts signiert, hier für gateOS:
 
 ```sh
 ksh sign-release.ksh /pfad/fromix-gateos-1.sec

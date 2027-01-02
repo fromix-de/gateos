@@ -91,7 +91,7 @@ gateOS has an installation medium of its own without a product: a hardened syste
 2. Boot the installation medium and follow the installer. It erases the selected disk completely.
 3. Log in with SSH or in the web interface and look at the state with `gatectl show`.
 
-Ready-made media will be published under Releases with the first version. Every step is described in the
+Ready-made media are available under [Releases](https://github.com/fromix-de/gateos/releases). Every step is described in the
 [manual, chapter Installation](docs/MANUAL.md#installation).
 
 ## Documentation
@@ -115,7 +115,7 @@ Ready-made media will be published under Releases with the first version. Every 
 
 Introduction, operation and questions about the security concept: [www.fromix.de](https://www.fromix.de). Please
 report errors and wishes as an [issue](https://github.com/fromix-de/gateos/issues), but vulnerabilities
-confidentially through the contact on [www.fromix.de](https://www.fromix.de).
+confidentially, see the [security policy](SECURITY.md#security-policy).
 
 ## License
 

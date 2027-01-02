@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.5
 
 require (
-	github.com/fromix-de/libgate v1.0.0
+	github.com/fromix-de/libgate v1.0.1
 	golang.org/x/crypto v0.60.0
 	golang.org/x/term v0.48.0
 )

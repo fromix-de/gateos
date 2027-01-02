@@ -90,7 +90,7 @@ Konsole und über SSH verwalten. Weboberfläche und Cluster gehören zu den Medi
 2. Installationsmedium starten und dem Installer folgen. Er löscht den gewählten Datenträger vollständig.
 3. Mit SSH oder in der Weboberfläche anmelden und mit `gatectl show` den Zustand ansehen.
 
-Fertige Medien erscheinen mit der ersten Version unter Releases. Jeder Schritt steht im
+Fertige Medien stehen unter [Releases](https://github.com/fromix-de/gateos/releases). Jeder Schritt steht im
 [Handbuch, Kapitel Installation](docs/HANDBUCH.md#installation).
 
 ## Dokumentation
@@ -114,7 +114,7 @@ Fertige Medien erscheinen mit der ersten Version unter Releases. Jeder Schritt s
 
 Einführung, Betrieb und Fragen zum Sicherheitskonzept: [www.fromix.de](https://www.fromix.de). Fehler und Wünsche
 nehmen wir als [Issue](https://github.com/fromix-de/gateos/issues) entgegen. Sicherheitslücken melden Sie bitte
-nicht öffentlich, sondern über den Kontakt auf [www.fromix.de](https://www.fromix.de).
+vertraulich, siehe [Sicherheitsrichtlinie](SECURITY.md).
 
 ## Lizenz
 
